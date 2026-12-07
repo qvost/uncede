@@ -1,0 +1,492 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+use uncede_artifact::{
+    BehaviorContract, CandidateManifest, Digest, ObjectStore, SourceScope, SourceTraceEvidence,
+    read_reference, write_reference,
+};
+use uncede_capture::{
+    CaptureBounds, DisposableSourceSession, NotionCaptureRequest, NotionConnection,
+    ParentPageGrant, ProvisionFixtureRequest, RecordSourceTracesRequest, open_capture,
+};
+use uncede_check::{DisposableDestinationSession, EvaluateRequest, GristReadConnection, Verdict};
+use uncede_migrate::{
+    AssessRequest, BackupRequest, GristConnection, MigrateRequest, RestoreRequest,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "uncede",
+    version,
+    about = "Capture Notion evidence, reconstruct Grist, and independently check preservation"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Retain bounded, immutable source observations.
+    Capture {
+        #[command(subcommand)]
+        command: CaptureCommand,
+    },
+    /// Create and operate an explicitly disposable native Notion fixture.
+    Notion {
+        #[command(subcommand)]
+        command: NotionCommand,
+    },
+    /// Validate a retained capture without contacting either service.
+    Inspect {
+        #[arg(long)]
+        capture: PathBuf,
+    },
+    /// Freeze an independent behavior contract and a deterministic direct plan.
+    Assess {
+        #[arg(long)]
+        capture: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Disclose unsupported formulas as frozen values. Never certifies edit behavior.
+        #[arg(long)]
+        materialize_unsupported_formulas: bool,
+    },
+    /// Create or resume a private destination, then run independent read-only checking.
+    Migrate {
+        #[arg(long)]
+        run: PathBuf,
+        #[command(flatten)]
+        destination: DestinationArgs,
+    },
+    /// Independently read the actual destination. Writes require an explicit disposable copy.
+    Check {
+        #[arg(long)]
+        run: PathBuf,
+        #[arg(long, default_value = "GRIST_API_KEY")]
+        token_env: String,
+        /// Digest or reference in the run's object store, repeatable.
+        #[arg(long)]
+        source_trace: Vec<String>,
+        /// Grant writes only to this existing, owner-restricted disposable copy.
+        #[arg(long)]
+        probe_copy: Option<String>,
+    },
+    /// Export a native .grist document and its bound source evidence into a portable directory.
+    Backup {
+        #[arg(long)]
+        run: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "GRIST_API_KEY")]
+        token_env: String,
+    },
+    /// Import a portable backup into a new private document without the original run journal.
+    Restore {
+        #[arg(long)]
+        backup: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        destination: DestinationArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaptureCommand {
+    /// Read selected Notion data sources. The scope file contains instance and data_sources.
+    Notion {
+        #[arg(long, required_unless_present = "fixture", conflicts_with = "fixture")]
+        scope: Option<PathBuf>,
+        /// Use only the data sources returned by a completed notion setup.
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "NOTION_TOKEN")]
+        token_env: String,
+    },
+    /// Import a reproducible fixture. Synthetic origin is retained.
+    Import {
+        manifest: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum NotionCommand {
+    /// Create Customers, Tasks, and fake records under exactly one empty test page.
+    Setup {
+        #[arg(long)]
+        parent_page: String,
+        #[arg(long)]
+        out: PathBuf,
+        /// Assert exclusive authority to create disposable fake data under this page.
+        #[arg(long)]
+        exclusive_disposable: bool,
+        #[arg(long, default_value = "NOTION_TOKEN")]
+        token_env: String,
+    },
+    /// Record frozen edit steps in the exact collector-created fixture and restore them.
+    Probe {
+        #[arg(long)]
+        capture: PathBuf,
+        #[arg(long)]
+        fixture: PathBuf,
+        /// Existing assessed run. Native trace objects and a separate source journal go here.
+        #[arg(long)]
+        run: PathBuf,
+        /// Assert exclusive writes to this disposable fixture during the trace session.
+        #[arg(long)]
+        exclusive_disposable: bool,
+        #[arg(long, default_value = "NOTION_TOKEN")]
+        token_env: String,
+    },
+}
+
+#[derive(Args)]
+struct DestinationArgs {
+    #[arg(long)]
+    grist_url: String,
+    /// Existing workspace restricted to the authenticated owner.
+    #[arg(long)]
+    workspace: i64,
+    #[arg(long, default_value = "GRIST_API_KEY")]
+    token_env: String,
+}
+
+fn credential(name: &str) -> Result<String> {
+    ensure!(
+        !name.is_empty(),
+        "credential environment variable name is empty"
+    );
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(value),
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            bail!("set runtime credential environment variable {name}")
+        }
+        Err(_) => bail!("runtime credential environment variable {name} is not Unicode"),
+    }
+}
+
+fn emit(value: Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+fn reference(value: &str, kind: &str) -> Result<Digest> {
+    if Path::new(value).is_file() {
+        Ok(read_reference(Path::new(value), kind)?)
+    } else {
+        value.parse().map_err(anyhow::Error::msg)
+    }
+}
+
+fn check_run(
+    run: &Path,
+    token_env: &str,
+    traces: &[String],
+    probe_copy: Option<&str>,
+) -> Result<u8> {
+    let store = ObjectStore::new(run);
+    let candidate_ref = read_reference(&run.join("candidate.ref"), "candidate")?;
+    let candidate: CandidateManifest = store.read_json(&candidate_ref)?;
+    let contract: BehaviorContract = store.read_json(&candidate.contract)?;
+    let connection = GristReadConnection::new(
+        &candidate.destination.base_url,
+        Some(credential(token_env)?),
+    )?;
+    let source_traces = traces
+        .iter()
+        .map(|value| {
+            store
+                .read_json::<SourceTraceEvidence>(&reference(value, "source_trace")?)
+                .map_err(Into::into)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let probe = probe_copy
+        .map(|copy| {
+            DisposableDestinationSession::authorize_copy(
+                &store,
+                connection.clone(),
+                &candidate,
+                copy,
+            )
+        })
+        .transpose()?;
+    let evaluation = uncede_check::evaluate(EvaluateRequest {
+        store: &store,
+        capture: &candidate.capture,
+        contract: &contract,
+        candidate: &candidate,
+        connection: &connection,
+        source_traces: &source_traces,
+        destination_probe: probe.as_ref(),
+    })?;
+    let evaluation_ref = evaluation.persist(&store)?;
+    emit(json!({"evaluation": evaluation_ref, "result": evaluation}))?;
+    Ok(match evaluation.verdict() {
+        Verdict::Checked => 0,
+        Verdict::Partial => 2,
+    })
+}
+
+fn private_empty_directory(path: &Path) -> Result<()> {
+    if path.exists() {
+        ensure!(
+            fs::symlink_metadata(path)?.file_type().is_dir(),
+            "output must be a regular directory"
+        );
+        ensure!(
+            fs::read_dir(path)?.next().is_none(),
+            "output directory must be empty"
+        );
+    } else {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)?;
+    }
+    Ok(())
+}
+
+fn portable_backup(run: &Path, output: &Path, token_env: &str) -> Result<u8> {
+    private_empty_directory(output)?;
+    let source = ObjectStore::new(run);
+    let candidate_ref = read_reference(&run.join("candidate.ref"), "candidate")?;
+    let candidate: CandidateManifest = source.read_json(&candidate_ref)?;
+    let connection = GristConnection::new(&candidate.destination.base_url, credential(token_env)?)?;
+    let result = uncede_migrate::backup(BackupRequest {
+        run_dir: run,
+        candidate: candidate_ref.clone(),
+        connection: &connection,
+        output: &output.join("document.grist"),
+    })?;
+    // Seal the bundle only after copying its immutable evidence. The recovery
+    // journal and runtime credentials are never part of a portable backup.
+    let destination = ObjectStore::new(output);
+    let evidence =
+        uncede_migrate::export_backup_evidence(&source, &destination, &result.backup_ref)?;
+    for (kind, digest) in [
+        ("capture", candidate.capture),
+        ("contract", candidate.contract),
+        ("plan", candidate.plan),
+        ("candidate", candidate_ref),
+    ] {
+        write_reference(&output.join(format!("{kind}.ref")), kind, digest)?;
+    }
+    write_reference(
+        &output.join("backup.ref"),
+        "backup",
+        result.backup_ref.clone(),
+    )?;
+    emit(
+        json!({"backup": result.backup_ref, "directory": output, "document": output.join("document.grist"),
+        "objects": evidence.objects, "object_bytes": evidence.bytes,
+        "scope": "Native destination document and manifest-bound capture, contract, plan, candidate, and backup state. Run journals, unreferenced objects, and separate checker reports are excluded. Source sharing is not reconstructed. No checker verdict is implied by backup success."}),
+    )?;
+    Ok(0)
+}
+
+fn run(cli: Cli) -> Result<u8> {
+    match cli.command {
+        Command::Capture { command } => {
+            let capture = match command {
+                CaptureCommand::Notion {
+                    scope,
+                    fixture,
+                    out,
+                    token_env,
+                } => {
+                    let scope: SourceScope = match (scope, fixture) {
+                        (Some(path), None) => {
+                            serde_json::from_slice(&fs::read(path).context("read source scope")?)?
+                        }
+                        (None, Some(path)) => uncede_capture::load_provisioned_fixture(path)?.scope,
+                        _ => bail!("select exactly one scope file or completed Notion fixture"),
+                    };
+                    let connection = NotionConnection::new(credential(&token_env)?)?;
+                    uncede_capture::capture_notion(
+                        NotionCaptureRequest {
+                            scope,
+                            output: out,
+                            bounds: CaptureBounds::default(),
+                        },
+                        &connection,
+                    )?
+                }
+                CaptureCommand::Import { manifest, out } => {
+                    uncede_capture::import_fixture(manifest, out)?
+                }
+            };
+            emit(
+                json!({"capture":capture.root, "origin":capture.manifest.origin, "store":capture.store.root(), "observations":capture.manifest.observations.len(), "limits":capture.manifest.limits, "assumptions":capture.manifest.assumptions}),
+            )?;
+            Ok(0)
+        }
+        Command::Notion { command } => match command {
+            NotionCommand::Setup {
+                parent_page,
+                out,
+                exclusive_disposable,
+                token_env,
+            } => {
+                let grant = ParentPageGrant::authorize(&parent_page, exclusive_disposable)?;
+                let connection = NotionConnection::new(credential(&token_env)?)?;
+                let fixture = uncede_capture::provision_customers_tasks(
+                    ProvisionFixtureRequest {
+                        grant,
+                        output: out.clone(),
+                        bounds: CaptureBounds::default(),
+                    },
+                    &connection,
+                )?;
+                emit(json!({"fixture":fixture,"directory":out,"preservation":"not evaluated"}))?;
+                Ok(0)
+            }
+            NotionCommand::Probe {
+                capture,
+                fixture,
+                run,
+                exclusive_disposable,
+                token_env,
+            } => {
+                let sealed = open_capture(capture)?;
+                let store = ObjectStore::new(&run);
+                let digest = read_reference(&run.join("contract.ref"), "contract")?;
+                let contract: BehaviorContract = store.read_json(&digest)?;
+                let frozen = uncede_check::freeze(&sealed.store, &sealed.root)?;
+                ensure!(
+                    serde_json::to_vec(&contract)? == serde_json::to_vec(&frozen)?,
+                    "run contract differs from independent frozen obligations"
+                );
+                let session = DisposableSourceSession::authorize_fixture(
+                    fixture,
+                    &sealed,
+                    exclusive_disposable,
+                )?;
+                let connection = NotionConnection::new(credential(&token_env)?)?;
+                let result = uncede_capture::record_source_traces(
+                    RecordSourceTracesRequest {
+                        capture: &sealed,
+                        contract: &contract,
+                        session: &session,
+                        output: run,
+                        bounds: CaptureBounds::default(),
+                    },
+                    &connection,
+                )?;
+                let code = if !result.restoration_verified {
+                    1
+                } else if result.complete {
+                    0
+                } else {
+                    2
+                };
+                emit(
+                    json!({"source_traces":result,"preservation":"not evaluated; supply retained traces to independent checking"}),
+                )?;
+                Ok(code)
+            }
+        },
+        Command::Inspect { capture } => {
+            let sealed = open_capture(capture)?;
+            emit(
+                json!({"capture":sealed.root, "manifest":sealed.manifest, "integrity":"verified", "behavior":"not evaluated"}),
+            )?;
+            Ok(0)
+        }
+        Command::Assess {
+            capture,
+            out,
+            materialize_unsupported_formulas,
+        } => {
+            let sealed = open_capture(&capture)?;
+            let contract = uncede_check::freeze(&sealed.store, &sealed.root)?;
+            let contract_ref = Digest::of(&serde_json::to_vec(&contract)?);
+            let assessment = uncede_migrate::assess_frozen(
+                AssessRequest {
+                    capture_store: capture,
+                    capture: sealed.root,
+                    contract: contract_ref,
+                    output: out.clone(),
+                    materialize_unsupported_formulas,
+                },
+                &contract,
+            )?;
+            emit(json!({"run":out, "assessment":assessment}))?;
+            Ok(if assessment.ready { 0 } else { 3 })
+        }
+        Command::Migrate { run, destination } => {
+            let connection =
+                GristConnection::new(&destination.grist_url, credential(&destination.token_env)?)?;
+            uncede_migrate::migrate_candidate(MigrateRequest {
+                run_dir: &run,
+                plan: read_reference(&run.join("plan.ref"), "plan")?,
+                connection: &connection,
+                workspace_id: destination.workspace,
+            })?;
+            check_run(&run, &destination.token_env, &[], None)
+        }
+        Command::Check {
+            run,
+            token_env,
+            source_trace,
+            probe_copy,
+        } => check_run(&run, &token_env, &source_trace, probe_copy.as_deref()),
+        Command::Backup {
+            run,
+            out,
+            token_env,
+        } => portable_backup(&run, &out, &token_env),
+        Command::Restore {
+            backup,
+            out,
+            destination,
+        } => {
+            let connection =
+                GristConnection::new(&destination.grist_url, credential(&destination.token_env)?)?;
+            let result = uncede_migrate::restore_backup(RestoreRequest {
+                backup_store: &backup,
+                backup: read_reference(&backup.join("backup.ref"), "backup")?,
+                output: &out,
+                connection: &connection,
+                workspace_id: destination.workspace,
+            })?;
+            for (kind, digest) in [
+                ("capture", &result.candidate.capture),
+                ("contract", &result.candidate.contract),
+                ("plan", &result.candidate.plan),
+            ] {
+                write_reference(&out.join(format!("{kind}.ref")), kind, digest.clone())?;
+            }
+            // A later owner edit may legitimately differ from the historical
+            // source. Restoration alone must not mint a preservation verdict.
+            emit(
+                json!({"candidate":result.candidate_ref, "destination":result.candidate.destination, "run":out,
+                "restoration":"native import completed", "preservation":"not evaluated"}),
+            )?;
+            Ok(0)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("uncede: {error:#}");
+            ExitCode::from(1)
+        }
+    }
+}

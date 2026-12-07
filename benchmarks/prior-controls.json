@@ -1,0 +1,48 @@
+{
+  "format_version": 1,
+  "run": "native-hybrid-01",
+  "summary_sha256": "2eff87ad84ffa56d7ce3d22d470adbdba65f5b84bb0ce0509e49fcc0a286fdb6",
+  "status": "retained_failed_mutant_injection",
+  "reason": "Native Grist Numeric formula columns coerced str($Estimate*2) to JSON numbers. The original control failed to inject numeric text. Later controls use a Text formula column, while the fixed typed expected value remains the number14.",
+  "systems": [
+    {
+      "system": "uncede",
+      "measurement_sha256": "4c2f1ba0c9549296a6ea0f6400c3e116ca4562bf8f361982882a12e965163584",
+      "observed_control": {
+        "actual_after_7": 14,
+        "checker_findings": {
+          "formula_edits": "unresolved",
+          "formula_snapshot": "matched"
+        },
+        "counterexample_executed": false,
+        "initial_snapshot_agreed": true,
+        "name": "numerictext",
+        "report_metrics_available": true
+      }
+    },
+    {
+      "system": "manual-native",
+      "measurement_sha256": "e41fc6f41f2cf6e1dc97026539d0ded093f14df488de51aab73c67d5fe687c17",
+      "observed_control": {
+        "actual_after_7": 14,
+        "checker_findings": {},
+        "counterexample_executed": false,
+        "initial_snapshot_agreed": true,
+        "name": "numerictext",
+        "report_metrics_available": false
+      }
+    },
+    {
+      "system": "csv-frozen",
+      "measurement_sha256": "eb3182e5b01669953a83eea68a49854d644f8ca55b6624d2b1969c12ba776cb9",
+      "observed_control": {
+        "actual_after_7": 14,
+        "checker_findings": {},
+        "counterexample_executed": false,
+        "initial_snapshot_agreed": true,
+        "name": "numerictext",
+        "report_metrics_available": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "kind": "synthetic_fixture_recipe",
+  "native_observation": false,
+  "customers": [
+    {"alias": "C1", "name": "Acme", "code": "north", "active": true},
+    {"alias": "C2", "name": "Acme", "code": "south", "active": false}
+  ],
+  "tasks": [
+    {"alias": "T1", "title": "Prepare estimate", "customer_alias": "C2", "estimate": 3, "double": 6}
+  ],
+  "formula_recipe": {"property_alias": "Double", "operand_property_alias": "Estimate", "family": "signed_int32_times_two"},
+  "formula_literal_controls": [
+    {"input": 7, "expected": 14},
+    {"input": -7, "expected": -14},
+    {"input": 0, "expected": 0},
+    {"input": -2147483648, "expected": -4294967296},
+    {"input": 2147483647, "expected": 4294967294}
+  ],
+  "native_binding_requirements": ["source_instance", "source_data_source_ids", "source_record_ids", "source_property_ids", "destination_document_id", "destination_table_ids", "destination_record_ids", "product_builds", "observation_interval", "raw_observation_digests"]
+}

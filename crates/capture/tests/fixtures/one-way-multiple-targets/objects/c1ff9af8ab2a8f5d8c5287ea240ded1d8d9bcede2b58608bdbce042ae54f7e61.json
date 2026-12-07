@@ -1,0 +1,30 @@
+{
+  "has_more": false,
+  "next_cursor": null,
+  "object": "list",
+  "property_item": {
+    "id": "cust",
+    "next_url": null,
+    "relation": {},
+    "type": "relation"
+  },
+  "results": [
+    {
+      "id": "cust",
+      "object": "property_item",
+      "relation": {
+        "id": "30000000-0000-4000-8000-000000000001"
+      },
+      "type": "relation"
+    },
+    {
+      "id": "cust",
+      "object": "property_item",
+      "relation": {
+        "id": "30000000-0000-4000-8000-000000000002"
+      },
+      "type": "relation"
+    }
+  ],
+  "type": "property_item"
+}

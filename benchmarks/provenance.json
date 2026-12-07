@@ -1,0 +1,31 @@
+{
+  "format_version": 1,
+  "description": "Byte-identical public development contract and independently authored scorer retained from the preflight review. The runner does not change expectations or scorer behavior.",
+  "files": [
+    {
+      "source": ".uncede-work/preflight/benchmark/README.md",
+      "retained": "CONTRACT.md",
+      "sha256": "248d496a1dd0a03c04538c7763ad1d7c8142d30bd41fc9127b4d4abd62099ccd"
+    },
+    {
+      "source": ".uncede-work/preflight/benchmark/suite.json",
+      "retained": "suite.json",
+      "sha256": "a7837660a230cf9aa9c03a5805fe053c16a154db0dc1f9e8d4729134b831f134"
+    },
+    {
+      "source": ".uncede-work/preflight/benchmark/score.py",
+      "retained": "score.py",
+      "sha256": "ea3032348e034fd34193748514ac7e10a23605fbd6b6795bd421c68c72d04790"
+    },
+    {
+      "source": ".uncede-work/preflight/benchmark/self_check.py",
+      "retained": "self_check.py",
+      "sha256": "51b828b47d181c43317a316131da34da65f6001d9252857393f3db867fa6c93d"
+    },
+    {
+      "source": ".uncede-work/preflight/benchmark/seed-workspace.json",
+      "retained": "seed-workspace.json",
+      "sha256": "1ba6876b1c80f4c20c538cb14ceb5d8bb745babfda4ebb712f776fd5d2f00017"
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "status": "scorer_self_checks_passed_only",
+  "suite_sha256": "a7837660a230cf9aa9c03a5805fe053c16a154db0dc1f9e8d4729134b831f134",
+  "case_count": 39,
+  "assertion_count": 92,
+  "checks": [
+    "float and integer JSON numbers agree exactly",
+    "numeric-looking text is rejected",
+    "booleans are not numbers",
+    "nonfinite numbers are rejected",
+    "literal unit rows exercise every protocol case",
+    "fabricated rows establish zero native-qualified cases",
+    "always-unresolved has zero positive match recall",
+    "always-unresolved detects zero demonstrated defects",
+    "omitted cases remain in denominator",
+    "duplicate case result rejects bundle",
+    "unknown case result rejects bundle"
+  ],
+  "always_unresolved_metrics": {
+    "positive_match_recall": {
+      "correct": 0,
+      "expected": 8
+    },
+    "broken_behavior_detection": {
+      "correct_changed": 0,
+      "known_broken": 6
+    },
+    "truthful_unresolved": {
+      "correct": 14,
+      "expected": 14
+    },
+    "false_preservation_on_known_broken": 0,
+    "unsupported_matches_on_missing_evidence": 0,
+    "unresolved_on_supported_positive": 8,
+    "unresolved_on_known_broken": 6,
+    "observed_labels": {
+      "unresolved": 28
+    },
+    "expected_labels": {
+      "matched": 8,
+      "unresolved": 14,
+      "changed": 6
+    }
+  },
+  "native_product_benchmark_executed": false,
+  "performance_benchmark_executed": false
+}

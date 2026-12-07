@@ -1,0 +1,348 @@
+{
+  "channel": {
+    "api_version": "2026-12-01",
+    "authority": "No account connection and no write authority",
+    "mode": "synthetic",
+    "principal": "synthetic-bot",
+    "product": "notion",
+    "source_instance": "synthetic:uncede-customers-tasks"
+  },
+  "consistency": {
+    "assumptions": [
+      "quiescence required for a consistent native capture"
+    ],
+    "claim": "none"
+  },
+  "evidence_kind": "synthetic_api_fixture",
+  "fixture_name": "rate-limit-receipt",
+  "format_version": 0,
+  "interval": {
+    "clock": "synthetic",
+    "end": "2026-12-06T10:00:00.000Z",
+    "start": "2026-12-06T10:00:00.000Z"
+  },
+  "limitations": [
+    "Synthetic observations cannot satisfy a native evidence requirement.",
+    "No source-native edit trace or permissions-equivalence evidence is included.",
+    "No actual wait, request retry, or timing experiment ran."
+  ],
+  "observations": [
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "customers-schema-before",
+      "request": {
+        "body": null,
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "GET",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000001",
+        "query": []
+      },
+      "response": {
+        "body_path": "objects/8e5a4a7b663c5221275f52967ee6888706c7fff4282ac5742c82a6d21a194b49.json",
+        "body_sha256": "8e5a4a7b663c5221275f52967ee6888706c7fff4282ac5742c82a6d21a194b49",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "tasks-schema-before",
+      "request": {
+        "body": null,
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "GET",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000002",
+        "query": []
+      },
+      "response": {
+        "body_path": "objects/91aa12eabbdf9e47b0e127316f997991068fdcd387699834809a0d7ae36c9649.json",
+        "body_sha256": "91aa12eabbdf9e47b0e127316f997991068fdcd387699834809a0d7ae36c9649",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "customers-page-1",
+      "pagination": {
+        "cursor_redacted": true,
+        "enumeration": "customers",
+        "next_observation": "customers-page-2",
+        "ordinal": 0
+      },
+      "request": {
+        "body": {
+          "archive_status": "active",
+          "page_size": 1,
+          "result_type": "page"
+        },
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "POST",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000001/query",
+        "query": [
+          [
+            "filter_properties",
+            "title"
+          ],
+          [
+            "filter_properties",
+            "note"
+          ],
+          [
+            "filter_properties",
+            "actv"
+          ]
+        ]
+      },
+      "response": {
+        "body_path": "objects/ddc1f27d2f9df4b61b2ded5087396740f836b40cc24e57e987075c538cc12794.json",
+        "body_sha256": "ddc1f27d2f9df4b61b2ded5087396740f836b40cc24e57e987075c538cc12794",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "customers-page-2",
+      "pagination": {
+        "cursor_redacted": true,
+        "enumeration": "customers",
+        "next_observation": null,
+        "ordinal": 1
+      },
+      "request": {
+        "body": {
+          "archive_status": "active",
+          "page_size": 1,
+          "result_type": "page",
+          "start_cursor": "__redacted_ephemeral_cursor__"
+        },
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "POST",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000001/query",
+        "query": [
+          [
+            "filter_properties",
+            "title"
+          ],
+          [
+            "filter_properties",
+            "note"
+          ],
+          [
+            "filter_properties",
+            "actv"
+          ]
+        ]
+      },
+      "response": {
+        "body_path": "objects/b269ba2e2bb7167f6861b99891785d380134ecf57819c1b858b80dcaef911b35.json",
+        "body_sha256": "b269ba2e2bb7167f6861b99891785d380134ecf57819c1b858b80dcaef911b35",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "tasks-page-rate-limit",
+      "request": {
+        "body": {
+          "archive_status": "active",
+          "page_size": 100,
+          "result_type": "page"
+        },
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "POST",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000002/query",
+        "query": [
+          [
+            "filter_properties",
+            "title"
+          ],
+          [
+            "filter_properties",
+            "cust"
+          ],
+          [
+            "filter_properties",
+            "estM"
+          ],
+          [
+            "filter_properties",
+            "calc"
+          ]
+        ]
+      },
+      "response": {
+        "body_path": "objects/12446b5732f27c420cebe7af05f1bc9d7d3d21cb2416ea7bd7f302fc0b928fc4.json",
+        "body_sha256": "12446b5732f27c420cebe7af05f1bc9d7d3d21cb2416ea7bd7f302fc0b928fc4",
+        "headers": {
+          "Retry-After": "75",
+          "content-type": "application/json"
+        },
+        "status": 429
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "tasks-page-1",
+      "pagination": {
+        "cursor_redacted": false,
+        "enumeration": "tasks",
+        "next_observation": null,
+        "ordinal": 0
+      },
+      "request": {
+        "body": {
+          "archive_status": "active",
+          "page_size": 100,
+          "result_type": "page"
+        },
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "POST",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000002/query",
+        "query": [
+          [
+            "filter_properties",
+            "title"
+          ],
+          [
+            "filter_properties",
+            "cust"
+          ],
+          [
+            "filter_properties",
+            "estM"
+          ],
+          [
+            "filter_properties",
+            "calc"
+          ]
+        ]
+      },
+      "response": {
+        "body_path": "objects/f22199a61ad1e99931b2f786b1e22f8b75b13331fd9d5796d07bc25882f65f4d.json",
+        "body_sha256": "f22199a61ad1e99931b2f786b1e22f8b75b13331fd9d5796d07bc25882f65f4d",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "task-customer-property",
+      "request": {
+        "body": null,
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "GET",
+        "path": "/v1/pages/40000000-0000-4000-8000-000000000001/properties/cust",
+        "query": []
+      },
+      "response": {
+        "body_path": "objects/3d096f29f6a3ddb6caf96f2f3b8634749209c1beb66ffdfb011d7be14a01eb02.json",
+        "body_sha256": "3d096f29f6a3ddb6caf96f2f3b8634749209c1beb66ffdfb011d7be14a01eb02",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "customers-schema-after",
+      "request": {
+        "body": null,
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "GET",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000001",
+        "query": []
+      },
+      "response": {
+        "body_path": "objects/8e5a4a7b663c5221275f52967ee6888706c7fff4282ac5742c82a6d21a194b49.json",
+        "body_sha256": "8e5a4a7b663c5221275f52967ee6888706c7fff4282ac5742c82a6d21a194b49",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    },
+    {
+      "finished_at": "2026-12-06T10:00:00.000Z",
+      "id": "tasks-schema-after",
+      "request": {
+        "body": null,
+        "headers": {
+          "Notion-Version": "2026-12-01"
+        },
+        "method": "GET",
+        "path": "/v1/data_sources/10000000-0000-4000-8000-000000000002",
+        "query": []
+      },
+      "response": {
+        "body_path": "objects/91aa12eabbdf9e47b0e127316f997991068fdcd387699834809a0d7ae36c9649.json",
+        "body_sha256": "91aa12eabbdf9e47b0e127316f997991068fdcd387699834809a0d7ae36c9649",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      },
+      "started_at": "2026-12-06T10:00:00.000Z",
+      "synthetic": true
+    }
+  ],
+  "purpose": "Retain failed attempts and honor server delay, including a workspace delay beyond 60 seconds.",
+  "scope": {
+    "data_source_ids": [
+      "10000000-0000-4000-8000-000000000001",
+      "10000000-0000-4000-8000-000000000002"
+    ],
+    "page_bodies": "not_observed",
+    "row_selection": "active pages only",
+    "sharing": "not_observed"
+  },
+  "transformations": [
+    "Bodies are independently authored minimal API-shaped JSON, not native response bytes.",
+    "Continuation tokens are represented by a fixed redaction marker and receipt links. No real token was obtained."
+  ]
+}

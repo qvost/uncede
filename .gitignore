@@ -1,0 +1,13 @@
+/target/
+/.uncede-work/
+/runs/
+/captures/
+/backups/
+/fixtures/
+*.grist
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.*
+!.env.example

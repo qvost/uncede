@@ -1,0 +1,75 @@
+{
+  "has_more": true,
+  "next_cursor": "__redacted_ephemeral_cursor__",
+  "object": "list",
+  "request_status": {
+    "type": "complete"
+  },
+  "results": [
+    {
+      "created_time": "2026-12-06T10:00:00.000Z",
+      "id": "30000000-0000-4000-8000-000000000001",
+      "in_trash": false,
+      "is_archived": false,
+      "last_edited_time": "2026-12-06T10:00:00.000Z",
+      "object": "page",
+      "parent": {
+        "data_source_id": "10000000-0000-4000-8000-000000000001",
+        "type": "data_source_id"
+      },
+      "properties": {
+        "Active": {
+          "checkbox": false,
+          "id": "actv",
+          "type": "checkbox"
+        },
+        "Name": {
+          "id": "title",
+          "title": [
+            {
+              "annotations": {
+                "bold": false,
+                "code": false,
+                "color": "default",
+                "italic": false,
+                "strikethrough": false,
+                "underline": false
+              },
+              "href": null,
+              "plain_text": "Acme",
+              "text": {
+                "content": "Acme",
+                "link": null
+              },
+              "type": "text"
+            }
+          ],
+          "type": "title"
+        },
+        "Notes": {
+          "id": "note",
+          "rich_text": [
+            {
+              "annotations": {
+                "bold": false,
+                "code": false,
+                "color": "default",
+                "italic": false,
+                "strikethrough": false,
+                "underline": false
+              },
+              "href": null,
+              "plain_text": "First customer",
+              "text": {
+                "content": "First customer",
+                "link": null
+              },
+              "type": "text"
+            }
+          ],
+          "type": "rich_text"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "created_time": "2026-12-06T10:00:00.000Z",
+  "id": "10000000-0000-4000-8000-000000000002",
+  "in_trash": false,
+  "is_archived": false,
+  "last_edited_time": "2026-12-06T10:00:00.000Z",
+  "object": "data_source",
+  "parent": {
+    "database_id": "20000000-0000-4000-8000-000000000002",
+    "type": "database_id"
+  },
+  "properties": {
+    "Customer": {
+      "id": "cust",
+      "name": "Customer",
+      "relation": {
+        "data_source_id": "10000000-0000-4000-8000-000000000001",
+        "database_id": "20000000-0000-4000-8000-000000000001",
+        "limit": 1,
+        "single_property": {},
+        "type": "single_property"
+      },
+      "type": "relation"
+    },
+    "Double": {
+      "formula": {
+        "expression": "prop(\"Estimate\") * 2"
+      },
+      "id": "calc",
+      "name": "Double",
+      "type": "formula"
+    },
+    "Estimate": {
+      "id": "f%3A%5Cp",
+      "name": "Estimate",
+      "number": {
+        "format": "number"
+      },
+      "type": "number"
+    },
+    "Name": {
+      "id": "title",
+      "name": "Name",
+      "title": {},
+      "type": "title"
+    }
+  },
+  "title": [
+    {
+      "annotations": {
+        "bold": false,
+        "code": false,
+        "color": "default",
+        "italic": false,
+        "strikethrough": false,
+        "underline": false
+      },
+      "href": null,
+      "plain_text": "Tasks",
+      "text": {
+        "content": "Tasks",
+        "link": null
+      },
+      "type": "text"
+    }
+  ]
+}

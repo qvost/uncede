@@ -1,0 +1,1040 @@
+//! Independent source interpretation, destination observation, and preservation verdicts.
+
+mod grist;
+mod numeric;
+mod probe;
+mod source;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use uncede_artifact::*;
+
+pub use grist::GristReadConnection;
+pub use probe::DisposableDestinationSession;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Checked,
+    Partial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    Matched,
+    Changed,
+    Unresolved,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Finding {
+    pub obligation: String,
+    pub status: FindingStatus,
+    pub detail: String,
+    pub evidence: Vec<Digest>,
+}
+
+/// Constructed only by `evaluate`; deserializing a saved tag cannot mint a verdict.
+#[derive(Clone, Debug, Serialize)]
+pub struct EvaluatedCandidate {
+    format_version: u32,
+    capture: Digest,
+    contract: Digest,
+    candidate: Digest,
+    destination: DestinationIdentity,
+    source_origin: EvidenceOrigin,
+    checked_started_ms: u64,
+    checked_finished_ms: u64,
+    state_before: Option<String>,
+    state_after: Option<String>,
+    verdict: Verdict,
+    findings: Vec<Finding>,
+    limitations: Vec<String>,
+    checker_build: String,
+}
+
+impl EvaluatedCandidate {
+    pub fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+    pub fn limitations(&self) -> &[String] {
+        &self.limitations
+    }
+    pub fn persist(&self, store: &ObjectStore) -> Result<Digest> {
+        Ok(store.put_json(self)?)
+    }
+}
+
+pub struct EvaluateRequest<'a> {
+    pub store: &'a ObjectStore,
+    pub capture: &'a Digest,
+    pub contract: &'a BehaviorContract,
+    pub candidate: &'a CandidateManifest,
+    pub connection: &'a GristReadConnection,
+    pub source_traces: &'a [SourceTraceEvidence],
+    pub destination_probe: Option<&'a DisposableDestinationSession>,
+}
+
+/// Freeze a complete first-route inventory by interpreting retained raw source bodies.
+pub fn freeze(store: &ObjectStore, capture: &Digest) -> Result<BehaviorContract> {
+    let source = source::SourceData::read(store, capture)?;
+    Ok(freeze_source(capture, &source))
+}
+
+fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContract {
+    let mut obligations = vec![
+        capability("destination:owner_only", "owner_only", None, None, true),
+        capability(
+            "destination:consistent_state",
+            "consistent_destination_state",
+            None,
+            None,
+            true,
+        ),
+        capability("capture:scope", "captured_scope_complete", None, None, true),
+        capability(
+            "source:sharing",
+            "source_sharing_equivalence",
+            None,
+            None,
+            false,
+        ),
+    ];
+    let mut inventory = Vec::new();
+    for (table_id, table) in &source.tables {
+        obligations.push(capability(
+            &format!("identity:{table_id}"),
+            "identity_coverage",
+            Some(table_id),
+            None,
+            true,
+        ));
+        for property in table.properties.values() {
+            inventory.push(FeatureInventoryItem {
+                data_source: table_id.clone(),
+                property: Some(property.id.clone()),
+                feature: property.kind.clone(),
+                observations: table.schema_receipts.clone(),
+            });
+            if !source::supported_kind(&property.kind) {
+                obligations.push(capability(
+                    &format!("feature:{table_id}:{}", property.id),
+                    &format!("unsupported:{}", property.kind),
+                    Some(table_id),
+                    Some(&property.id),
+                    false,
+                ));
+            }
+        }
+        for (record_id, record) in &table.records {
+            let record_ref = RecordRef {
+                data_source: table_id.clone(),
+                id: record_id.clone(),
+            };
+            obligations.push(Obligation {
+                id: format!("record:{table_id}:{record_id}"),
+                required: true,
+                evidence: EvidenceRequirement::CapturedReads,
+                scenario: Scenario::Snapshot {
+                    query: Query::RecordExists {
+                        record: record_ref.clone(),
+                    },
+                },
+            });
+            for property in table.properties.values() {
+                let query = if property.kind == "relation" {
+                    Query::Reference {
+                        record: record_ref.clone(),
+                        property: property.id.clone(),
+                    }
+                } else {
+                    Query::Field {
+                        record: record_ref.clone(),
+                        property: property.id.clone(),
+                    }
+                };
+                obligations.push(Obligation {
+                    id: format!("snapshot:{table_id}:{record_id}:{}", property.id),
+                    required: true,
+                    scenario: Scenario::Snapshot {
+                        query: query.clone(),
+                    },
+                    evidence: EvidenceRequirement::CapturedReads,
+                });
+                if property.kind == "formula" {
+                    let operand = property
+                        .expression
+                        .as_deref()
+                        .and_then(source::doubled_property)
+                        .and_then(|name| table.properties.values().find(|p| p.name == name));
+                    if let Some(operand) = operand {
+                        obligations.push(capability(
+                            &format!("formula:{table_id}:{record_id}:{}", property.id),
+                            "native_numeric_formula",
+                            Some(table_id),
+                            Some(&property.id),
+                            true,
+                        ));
+                        let mut steps = Vec::new();
+                        for value in [7i64, -7, 0, i32::MIN as i64, i32::MAX as i64] {
+                            steps.push(TraceStep::Edit {
+                                edit: Edit::SetField {
+                                    record: record_ref.clone(),
+                                    property: operand.id.clone(),
+                                    value: json!(value),
+                                },
+                            });
+                            steps.push(TraceStep::Query {
+                                query: query.clone(),
+                            });
+                        }
+                        obligations.push(Obligation {
+                            id: format!("edits:{table_id}:{record_id}:{}", property.id),
+                            required: true,
+                            scenario: Scenario::EditTrace { steps },
+                            evidence: EvidenceRequirement::NativeTrace,
+                        });
+                    } else {
+                        obligations.push(capability(
+                            &format!("formula:{table_id}:{record_id}:{}", property.id),
+                            "unsupported_formula",
+                            Some(table_id),
+                            Some(&property.id),
+                            true,
+                        ));
+                    }
+                }
+                if let Some(source::SourceValue::References(targets)) = record
+                    .fields
+                    .get(&property.id)
+                    .and_then(|f| f.value.as_ref())
+                    && targets.len() == 1
+                {
+                    let target = &targets[0];
+                    if let Some(target_table) = source.tables.get(&target.data_source) {
+                        if let Some(title) =
+                            target_table.properties.values().find(|p| p.kind == "title")
+                        {
+                            obligations.push(Obligation {
+                                id: format!("rename:{table_id}:{record_id}:{}", property.id),
+                                required: true,
+                                evidence: EvidenceRequirement::NativeTrace,
+                                scenario: Scenario::EditTrace {
+                                    steps: vec![
+                                        TraceStep::Edit {
+                                            edit: Edit::SetField {
+                                                record: target.clone(),
+                                                property: title.id.clone(),
+                                                value: json!("Uncede reference rename probe"),
+                                            },
+                                        },
+                                        TraceStep::Query {
+                                            query: query.clone(),
+                                        },
+                                    ],
+                                },
+                            });
+                        }
+                        if let Some(other) =
+                            target_table.records.keys().find(|id| **id != target.id)
+                        {
+                            obligations.push(Obligation {
+                                id: format!("reassign:{table_id}:{record_id}:{}", property.id),
+                                required: true,
+                                evidence: EvidenceRequirement::NativeTrace,
+                                scenario: Scenario::EditTrace {
+                                    steps: vec![
+                                        TraceStep::Edit {
+                                            edit: Edit::SetReference {
+                                                record: record_ref.clone(),
+                                                property: property.id.clone(),
+                                                target: Some(RecordRef {
+                                                    data_source: target.data_source.clone(),
+                                                    id: other.clone(),
+                                                }),
+                                            },
+                                        },
+                                        TraceStep::Query { query },
+                                    ],
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (index, gap) in source.gaps.iter().enumerate() {
+        inventory.push(FeatureInventoryItem {
+            data_source: String::new(),
+            property: None,
+            feature: format!("observation_gap:{gap}"),
+            observations: vec![],
+        });
+        obligations.push(capability(
+            &format!("gap:{index}"),
+            "observation_gap",
+            None,
+            None,
+            true,
+        ));
+    }
+    BehaviorContract {
+        format_version: FORMAT_VERSION,
+        capture: capture.clone(),
+        obligations,
+        inventory,
+    }
+}
+
+fn capability(
+    id: &str,
+    feature: &str,
+    table: Option<&str>,
+    property: Option<&str>,
+    required: bool,
+) -> Obligation {
+    Obligation {
+        id: id.into(),
+        required,
+        evidence: EvidenceRequirement::CapturedReads,
+        scenario: Scenario::Capability {
+            feature: feature.into(),
+            data_source: table.map(str::to_owned),
+            property: property.map(str::to_owned),
+        },
+    }
+}
+
+/// Check original evidence and native destination reads. This never invokes migration.
+pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
+    let started = now_ms();
+    let source = source::SourceData::read(request.store, request.capture)?;
+    let frozen = freeze_source(request.capture, &source);
+    ensure!(
+        serde_json::to_value(&frozen)? == serde_json::to_value(request.contract)?,
+        "contract differs from the complete independently frozen obligation inventory"
+    );
+    let contract_digest = Digest::of(&serde_json::to_vec(request.contract)?);
+    ensure!(
+        request.candidate.format_version == FORMAT_VERSION
+            && request.candidate.capture == *request.capture
+            && request.candidate.contract == contract_digest,
+        "candidate dependencies do not match capture and frozen contract"
+    );
+    request
+        .connection
+        .validate_destination(&request.candidate.destination)?;
+    let mut ids = BTreeSet::new();
+    ensure!(
+        request
+            .contract
+            .obligations
+            .iter()
+            .all(|o| ids.insert(&o.id)),
+        "duplicate obligation IDs"
+    );
+    let observation = request
+        .connection
+        .observe(request.store, request.candidate)?;
+    let correspondence = Correspondence::validate(&source, request.candidate, &observation);
+    let mut findings = Vec::new();
+    for obligation in &request.contract.obligations {
+        let (status, detail, extra_evidence) = match &obligation.scenario {
+            Scenario::Snapshot { query } => {
+                let (status, detail) =
+                    compare_snapshot(query, &source, &observation, &correspondence);
+                (status, detail, vec![])
+            }
+            Scenario::Capability {
+                feature,
+                data_source,
+                property,
+            } => {
+                let (status, detail) = check_capability(
+                    feature,
+                    data_source.as_deref(),
+                    property.as_deref(),
+                    &source,
+                    &observation,
+                    &correspondence,
+                );
+                (status, detail, vec![])
+            }
+            Scenario::EditTrace { steps } => check_trace(
+                obligation,
+                steps,
+                &source,
+                &observation,
+                &correspondence,
+                &request,
+            ),
+        };
+        let mut evidence = observation.receipts.clone();
+        evidence.extend(extra_evidence);
+        findings.push(Finding {
+            obligation: obligation.id.clone(),
+            status,
+            detail,
+            evidence,
+        });
+    }
+    ensure!(
+        findings.len() == request.contract.obligations.len(),
+        "incomplete finding inventory"
+    );
+    let verdict = if request
+        .contract
+        .obligations
+        .iter()
+        .zip(&findings)
+        .all(|(o, f)| !o.required || f.status == FindingStatus::Matched)
+    {
+        Verdict::Checked
+    } else {
+        Verdict::Partial
+    };
+    let mut limitations = source.manifest.assumptions.clone();
+    limitations.extend(
+        source
+            .manifest
+            .limits
+            .iter()
+            .map(|l| format!("{}: {}", l.code, l.detail)),
+    );
+    limitations.push("Findings apply only to the selected scope, captured observations, and evaluated destination interval. Product administrators remain trusted.".into());
+    limitations.push("Capture collectors and native trace provenance/admission remain trusted. Artifact hashes and origin tags do not authenticate vendor responses.".into());
+    if source.manifest.origin != EvidenceOrigin::Native {
+        limitations.push("Source observations are not native. Synthetic/imported evidence cannot establish executed native source behavior.".into());
+    }
+    let executable = std::fs::read(std::env::current_exe()?)
+        .context("checker executable cannot be identified")?;
+    Ok(EvaluatedCandidate {
+        format_version: FORMAT_VERSION,
+        capture: request.capture.clone(),
+        contract: contract_digest,
+        candidate: Digest::of(&serde_json::to_vec(request.candidate)?),
+        destination: request.candidate.destination.clone(),
+        source_origin: source.manifest.origin,
+        checked_started_ms: started,
+        checked_finished_ms: now_ms(),
+        state_before: observation.state_before,
+        state_after: observation.state_after,
+        verdict,
+        findings,
+        limitations,
+        checker_build: format!(
+            "uncede-check/{} executable-sha256:{}",
+            env!("CARGO_PKG_VERSION"),
+            Digest::of(&executable)
+        ),
+    })
+}
+
+struct Correspondence<'a> {
+    tables: BTreeMap<String, &'a TableMapping>,
+    rows: BTreeMap<String, BTreeMap<String, i64>>,
+    properties: BTreeMap<String, BTreeMap<String, &'a PropertyMapping>>,
+    errors: BTreeMap<String, String>,
+    gaps: BTreeMap<String, String>,
+    identity_valid: bool,
+}
+
+impl<'a> Correspondence<'a> {
+    fn validate(
+        source: &source::SourceData,
+        candidate: &'a CandidateManifest,
+        destination: &grist::ObservedDestination,
+    ) -> Self {
+        let mut result = Self {
+            tables: BTreeMap::new(),
+            rows: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            errors: BTreeMap::new(),
+            gaps: BTreeMap::new(),
+            identity_valid: false,
+        };
+        let mut destination_tables = BTreeSet::new();
+        for mapping in &candidate.tables {
+            result.rows.insert(
+                mapping.source_data_source.clone(),
+                mapping
+                    .rows
+                    .iter()
+                    .map(|r| (r.source_record.clone(), r.destination_row))
+                    .collect(),
+            );
+            result.properties.insert(
+                mapping.source_data_source.clone(),
+                mapping
+                    .properties
+                    .iter()
+                    .map(|p| (p.source_property.clone(), p))
+                    .collect(),
+            );
+            if result
+                .tables
+                .insert(mapping.source_data_source.clone(), mapping)
+                .is_some()
+                || !destination_tables.insert(&mapping.destination_table)
+            {
+                result.errors.insert(
+                    mapping.source_data_source.clone(),
+                    "duplicate source or destination table mapping".into(),
+                );
+            }
+        }
+        let unknown_sources: Vec<_> = result
+            .tables
+            .keys()
+            .filter(|key| !source.tables.contains_key(*key))
+            .cloned()
+            .collect();
+        if !unknown_sources.is_empty() {
+            for key in source.tables.keys() {
+                result.errors.insert(
+                    key.clone(),
+                    format!(
+                        "candidate maps unknown source tables: {}",
+                        unknown_sources.join(", ")
+                    ),
+                );
+            }
+        }
+        for (table_id, table) in &source.tables {
+            let Some(mapping) = result.tables.get(table_id) else {
+                result.errors.insert(
+                    table_id.clone(),
+                    "source table has no correspondence".into(),
+                );
+                continue;
+            };
+            if let Some(reason) = destination.unavailable.get(&mapping.destination_table) {
+                result.gaps.insert(table_id.clone(), reason.clone());
+                continue;
+            }
+            let Some(actual) = destination.tables.get(&mapping.destination_table) else {
+                result.errors.insert(
+                    table_id.clone(),
+                    "actual destination table is unreadable or absent".into(),
+                );
+                continue;
+            };
+            let source_rows: BTreeSet<_> = table.records.keys().cloned().collect();
+            let mapped_sources: BTreeSet<_> = mapping
+                .rows
+                .iter()
+                .map(|r| r.source_record.clone())
+                .collect();
+            let mapped_rows: BTreeSet<_> = mapping.rows.iter().map(|r| r.destination_row).collect();
+            let actual_rows: BTreeSet<_> = actual.rows.keys().copied().collect();
+            if mapped_sources.len() != mapping.rows.len()
+                || mapped_rows.len() != mapping.rows.len()
+                || mapped_sources != source_rows
+                || mapped_rows != actual_rows
+                || mapped_rows.iter().any(|r| *r <= 0)
+            {
+                result.errors.insert(
+                    table_id.clone(),
+                    "identity map is not a bijection covering the captured and actual rows".into(),
+                );
+            }
+            let properties: BTreeSet<_> = mapping
+                .properties
+                .iter()
+                .map(|p| p.source_property.as_str())
+                .collect();
+            let columns: BTreeSet<_> = mapping
+                .properties
+                .iter()
+                .map(|p| p.destination_column.as_str())
+                .collect();
+            if properties.len() != mapping.properties.len()
+                || columns.len() != mapping.properties.len()
+                || properties != table.properties.keys().map(String::as_str).collect()
+            {
+                result.errors.insert(
+                    table_id.clone(),
+                    "property correspondence is duplicate or incomplete".into(),
+                );
+            }
+        }
+        result.identity_valid = source.tables.keys().all(|table_id| {
+            check_capability(
+                "identity_coverage",
+                Some(table_id),
+                None,
+                source,
+                destination,
+                &result,
+            )
+            .0 == FindingStatus::Matched
+        });
+        result
+    }
+
+    fn cell(
+        &self,
+        record: &RecordRef,
+        property: &str,
+    ) -> Result<(&TableMapping, i64, &PropertyMapping)> {
+        if let Some(error) = self.errors.get(&record.data_source) {
+            bail!("{error}");
+        }
+        let table = self
+            .tables
+            .get(&record.data_source)
+            .context("source table has no destination correspondence")?;
+        let row = self
+            .row_id(record)
+            .context("source record has no unique destination row")?;
+        let property = self
+            .properties
+            .get(&record.data_source)
+            .and_then(|p| p.get(property))
+            .context("property has no destination column")?;
+        Ok((table, row, property))
+    }
+
+    fn row_id(&self, record: &RecordRef) -> Option<i64> {
+        self.rows.get(&record.data_source)?.get(&record.id).copied()
+    }
+}
+
+fn matched(detail: impl Into<String>) -> (FindingStatus, String) {
+    (FindingStatus::Matched, detail.into())
+}
+fn changed(detail: impl Into<String>) -> (FindingStatus, String) {
+    (FindingStatus::Changed, detail.into())
+}
+fn unresolved(detail: impl Into<String>) -> (FindingStatus, String) {
+    (FindingStatus::Unresolved, detail.into())
+}
+
+fn compare_snapshot(
+    query: &Query,
+    source: &source::SourceData,
+    destination: &grist::ObservedDestination,
+    map: &Correspondence<'_>,
+) -> (FindingStatus, String) {
+    let (record, property) = match query {
+        Query::RecordExists { record } => {
+            if let Some(gap) = map.gaps.get(&record.data_source) {
+                return unresolved(gap);
+            }
+            if let Some(error) = map.errors.get(&record.data_source) {
+                return changed(error);
+            }
+            let exists = map
+                .tables
+                .get(&record.data_source)
+                .and_then(|t| map.row_id(record).map(|row| (t, row)))
+                .and_then(|(t, r)| {
+                    destination
+                        .tables
+                        .get(&t.destination_table)
+                        .map(|d| d.rows.contains_key(&r))
+                })
+                .unwrap_or(false);
+            return if exists {
+                matched("captured record has a distinct actual destination row")
+            } else {
+                changed("captured record is absent from the actual destination")
+            };
+        }
+        Query::Field { record, property } | Query::Reference { record, property } => {
+            (record, property)
+        }
+    };
+    if let Some(gap) = map.gaps.get(&record.data_source) {
+        return unresolved(gap);
+    }
+    let Some(source_table) = source.tables.get(&record.data_source) else {
+        return unresolved("source table was not observed");
+    };
+    if !source_table.gaps.is_empty() {
+        return unresolved(source_table.gaps.join("; "));
+    }
+    let Some(field) = source_table
+        .records
+        .get(&record.id)
+        .and_then(|r| r.fields.get(property))
+    else {
+        return unresolved("source property was not observed; absence and null are not inferred");
+    };
+    let Some(expected) = &field.value else {
+        return unresolved(
+            field
+                .gap
+                .clone()
+                .unwrap_or_else(|| "source value is unavailable".into()),
+        );
+    };
+    let (table, row, mapping) = match map.cell(record, property) {
+        Ok(v) => v,
+        Err(error) => return changed(error.to_string()),
+    };
+    if matches!(
+        mapping.disposition,
+        Disposition::Archived { .. } | Disposition::Omitted { .. }
+    ) {
+        return unresolved(
+            "property is archived or omitted, so no editable value claim is established",
+        );
+    }
+    let Some(actual_table) = destination.tables.get(&table.destination_table) else {
+        return unresolved("destination table read unavailable");
+    };
+    let Some(actual) = actual_table
+        .rows
+        .get(&row)
+        .and_then(|fields| fields.get(&mapping.destination_column))
+    else {
+        return changed("actual destination cell is absent");
+    };
+    match expected {
+        source::SourceValue::Scalar(expected) => {
+            if source::same_scalar(expected, actual) {
+                matched(
+                    "actual typed destination value agrees with the captured source observation",
+                )
+            } else {
+                changed(format!(
+                    "typed destination value differs: observed {actual}, captured {expected}"
+                ))
+            }
+        }
+        source::SourceValue::References(targets) => {
+            let Some(column) = actual_table.columns.get(&mapping.destination_column) else {
+                return changed("reference column metadata is absent");
+            };
+            if targets.len() > 1 {
+                return unresolved(
+                    "multi-target relations are outside the initial reference family",
+                );
+            }
+            let expected_row = targets.first().and_then(|target| {
+                map.tables
+                    .get(&target.data_source)
+                    .and_then(|t| map.row_id(target).map(|row| (t, row)))
+            });
+            let expected_column_type = targets
+                .first()
+                .and_then(|target| map.tables.get(&target.data_source))
+                .map(|t| format!("Ref:{}", t.destination_table));
+            if let Some(kind) = expected_column_type {
+                if column.kind != kind {
+                    return changed(
+                        "actual destination column is not a reference to the mapped target table",
+                    );
+                }
+            } else if !column.kind.starts_with("Ref:") {
+                return changed(
+                    "an empty source relation was reconstructed as a non-reference value",
+                );
+            }
+            if targets.is_empty() {
+                return if actual.is_null() || actual.as_i64() == Some(0) {
+                    matched("observed empty relation remains an empty native reference")
+                } else {
+                    changed("observed empty relation gained a target")
+                };
+            }
+            let Some((target_table, expected_row)) = expected_row else {
+                return unresolved(
+                    "referenced source identity has no validated target correspondence",
+                );
+            };
+            if map.errors.contains_key(&target_table.source_data_source) {
+                return changed("referenced table has an invalid identity correspondence");
+            }
+            if actual.as_i64() == Some(expected_row) {
+                matched("actual native reference points to the separately validated target row")
+            } else {
+                changed("native reference points to a different record identity")
+            }
+        }
+    }
+}
+
+fn check_capability(
+    feature: &str,
+    data_source: Option<&str>,
+    property: Option<&str>,
+    source: &source::SourceData,
+    destination: &grist::ObservedDestination,
+    map: &Correspondence<'_>,
+) -> (FindingStatus, String) {
+    match feature {
+        "owner_only" => match &destination.owner_only {
+            Ok(()) => matched(
+                "effective access is restricted to the current owner at both observations; deployment administrators remain trusted",
+            ),
+            Err(error) => unresolved(error),
+        },
+        "consistent_destination_state" => {
+            if destination.consistent() {
+                matched(
+                    "native document state and separately observed effective access remained stable across the bounded read interval",
+                )
+            } else {
+                unresolved(
+                    "destination state or access changed, or the required native state binding was unavailable",
+                )
+            }
+        }
+        "captured_scope_complete" => {
+            if source.gaps.is_empty()
+                && source
+                    .tables
+                    .values()
+                    .all(|t| t.gaps.is_empty() && t.enumeration_complete)
+            {
+                matched(
+                    "selected-source enumeration and access receipts meet the bounded capture requirements; no atomic snapshot is implied",
+                )
+            } else {
+                unresolved(source.all_gaps().join("; "))
+            }
+        }
+        "identity_coverage" => {
+            let table_id = data_source.unwrap_or_default();
+            if let Some(gap) = map.gaps.get(table_id) {
+                return unresolved(gap);
+            }
+            if let Some(error) = map.errors.get(table_id) {
+                return changed(error);
+            }
+            let Some(table) = source.tables.get(table_id) else {
+                return unresolved("source table unavailable");
+            };
+            if !table.gaps.is_empty() || !table.enumeration_complete {
+                return unresolved("captured source inventory is incomplete");
+            }
+            for record_id in table.records.keys() {
+                for property in table.properties.keys() {
+                    let result = compare_snapshot(
+                        &Query::Field {
+                            record: RecordRef {
+                                data_source: table_id.into(),
+                                id: record_id.clone(),
+                            },
+                            property: property.clone(),
+                        },
+                        source,
+                        destination,
+                        map,
+                    );
+                    if result.0 == FindingStatus::Changed {
+                        return changed(format!(
+                            "identity correspondence disagrees with actual values: {}",
+                            result.1
+                        ));
+                    }
+                    if result.0 == FindingStatus::Unresolved {
+                        return unresolved(format!(
+                            "identity correspondence cannot be fully validated: {}",
+                            result.1
+                        ));
+                    }
+                }
+            }
+            matched(
+                "bijection, row coverage, typed values and relation edges independently validate the proposed correspondence",
+            )
+        }
+        "native_numeric_formula" => {
+            let Some(table_id) = data_source else {
+                return unresolved("formula source table unavailable");
+            };
+            let Some(property_id) = property else {
+                return unresolved("formula property unavailable");
+            };
+            let Some(table) = map.tables.get(table_id) else {
+                return changed("formula table has no destination correspondence");
+            };
+            let Some(mapping) = table
+                .properties
+                .iter()
+                .find(|p| p.source_property == property_id)
+            else {
+                return changed("formula property has no destination correspondence");
+            };
+            let Some(column) = destination
+                .tables
+                .get(&table.destination_table)
+                .and_then(|t| t.columns.get(&mapping.destination_column))
+            else {
+                return unresolved("formula metadata could not be read");
+            };
+            if !column.is_formula || column.formula.trim().is_empty() {
+                return changed(
+                    "captured formula was materialized; actual destination metadata has no executable formula",
+                );
+            }
+            if column.kind != "Numeric" {
+                return unresolved(
+                    "the declared signed-32-bit doubling fragment requires independently established Numeric output; narrower or unknown result types cannot inherit that evidence",
+                );
+            }
+            matched(
+                "actual destination has a native Numeric formula; this metadata finding does not establish edit equivalence",
+            )
+        }
+        "source_sharing_equivalence" => {
+            unresolved("reconstruction of source sharing and inherited permissions is outside v0")
+        }
+        "observation_gap" => unresolved(source.gaps.join("; ")),
+        _ => unresolved(format!("unsupported or unobserved capability: {feature}")),
+    }
+}
+
+fn check_trace(
+    obligation: &Obligation,
+    steps: &[TraceStep],
+    source: &source::SourceData,
+    destination: &grist::ObservedDestination,
+    map: &Correspondence<'_>,
+    request: &EvaluateRequest<'_>,
+) -> (FindingStatus, String, Vec<Digest>) {
+    let mut evidence = Vec::new();
+    let outcome = (|| {
+        let mut formula_targets = BTreeSet::new();
+        let mut formula_gap = None;
+        for step in steps {
+            let TraceStep::Query { query } = step else {
+                continue;
+            };
+            let (record, property) = match query {
+                Query::Field { record, property } | Query::Reference { record, property } => {
+                    (record, property)
+                }
+                Query::RecordExists { .. } => continue,
+            };
+            if !formula_targets.insert((&record.data_source, &record.id, property)) {
+                continue;
+            }
+            if source
+                .tables
+                .get(&record.data_source)
+                .and_then(|t| t.properties.get(property))
+                .is_some_and(|p| p.kind == "formula")
+            {
+                let capability = check_capability(
+                    "native_numeric_formula",
+                    Some(&record.data_source),
+                    Some(property),
+                    source,
+                    destination,
+                    map,
+                );
+                if capability.0 == FindingStatus::Changed {
+                    return capability;
+                }
+                let Some(operand) = source.tables.get(&record.data_source).and_then(|t| {
+                    t.properties
+                        .get(property)
+                        .and_then(|p| p.expression.as_deref())
+                        .and_then(source::doubled_property)
+                        .and_then(|name| t.properties.values().find(|p| p.name == name))
+                }) else {
+                    formula_gap.get_or_insert("formula fragment not independently supported");
+                    continue;
+                };
+                let current = source
+                    .tables
+                    .get(&record.data_source)
+                    .and_then(|t| t.records.get(&record.id))
+                    .and_then(|r| r.fields.get(&operand.id))
+                    .and_then(|f| f.value.as_ref());
+                if !matches!(current, Some(source::SourceValue::Scalar(v)) if source::int32(v).is_some())
+                {
+                    formula_gap.get_or_insert("current formula operand is missing, null, or outside the declared integer domain");
+                }
+            }
+        }
+        if let Some(reason) = formula_gap {
+            return unresolved(reason);
+        }
+        if !destination.consistent() {
+            return unresolved(
+                "candidate state is not stable enough to bind disposable edit evidence",
+            );
+        }
+        if !map.identity_valid {
+            return unresolved(
+                "identity correspondence must be fully validated before edit probes",
+            );
+        }
+        let trace = request.source_traces.iter().find(|trace| {
+            trace.capture == *request.capture
+                && trace.obligation == obligation.id
+                && trace.origin == EvidenceOrigin::Native
+                && trace.steps == steps
+        });
+        let source_comparison = if source.manifest.origin != EvidenceOrigin::Native {
+            Err("synthetic or imported source observations cannot establish a native source edit trace".to_owned())
+        } else if let Some(trace) = trace {
+            match source::native_trace_queries(request.store, source, trace) {
+                Ok(values) => match request.store.put_json(trace) {
+                    Ok(digest) => {
+                        evidence.push(digest);
+                        Ok(values)
+                    }
+                    Err(error) => Err(format!("source trace could not be retained: {error}")),
+                },
+                Err(error) => Err(format!(
+                    "source trace is inapplicable or incomplete: {error}"
+                )),
+            }
+        } else {
+            Err(
+                "no admitted applicable native source trace for this obligation and capture"
+                    .to_owned(),
+            )
+        };
+        let Some(session) = request.destination_probe else {
+            return unresolved(match &source_comparison {
+                Ok(_) => "applicable source evidence exists, but no explicit disposable destination write grant was supplied".to_owned(),
+                Err(reason) => reason.clone(),
+            });
+        };
+        match session.execute(
+            request.store,
+            request.candidate,
+            source,
+            map,
+            steps,
+            source_comparison.as_ref().ok().map(Vec::as_slice),
+        ) {
+            Ok(outcome) => {
+                evidence.push(outcome.receipt);
+                match (source_comparison, outcome.result) {
+                    (Err(reason), Ok(_)) => unresolved(format!(
+                        "destination observation only, source comparison unavailable: {reason}; executed native destination sequence and restoration receipts are retained"
+                    )),
+                    (Err(reason), Err(error)) => unresolved(format!(
+                        "destination observation only, source comparison unavailable: {reason}; destination probe could not establish restoration or bounded execution: {error}"
+                    )),
+                    (Ok(_), Ok(None)) => matched(
+                        "source and disposable native destination observations agree on exactly the executed edit/query sequence",
+                    ),
+                    (Ok(_), Ok(Some(reason))) => changed(reason),
+                    (Ok(_), Err(error)) => unresolved(format!(
+                        "destination probe could not establish behavior: {error}"
+                    )),
+                }
+            }
+            Err(error) => unresolved(format!(
+                "destination probe preflight could not establish a safe execution: {error}"
+            )),
+        }
+    })();
+    (outcome.0, outcome.1, evidence)
+}

@@ -1,0 +1,51 @@
+{
+  "created_time": "2026-12-06T10:00:00.000Z",
+  "id": "10000000-0000-4000-8000-000000000001",
+  "in_trash": false,
+  "is_archived": false,
+  "last_edited_time": "2026-12-06T10:00:00.000Z",
+  "object": "data_source",
+  "parent": {
+    "database_id": "20000000-0000-4000-8000-000000000001",
+    "type": "database_id"
+  },
+  "properties": {
+    "Active": {
+      "checkbox": {},
+      "id": "actv",
+      "name": "Active",
+      "type": "checkbox"
+    },
+    "Name": {
+      "id": "title",
+      "name": "Name",
+      "title": {},
+      "type": "title"
+    },
+    "Notes": {
+      "id": "note",
+      "name": "Notes",
+      "rich_text": {},
+      "type": "rich_text"
+    }
+  },
+  "title": [
+    {
+      "annotations": {
+        "bold": false,
+        "code": false,
+        "color": "default",
+        "italic": false,
+        "strikethrough": false,
+        "underline": false
+      },
+      "href": null,
+      "plain_text": "Customers",
+      "text": {
+        "content": "Customers",
+        "link": null
+      },
+      "type": "text"
+    }
+  ]
+}

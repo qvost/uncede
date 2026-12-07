@@ -1,0 +1,10 @@
+{
+  "additional_data": {
+    "rate_limit_reason": "public_api_space_request_rate_limit",
+    "retry_after": "75"
+  },
+  "code": "rate_limited",
+  "message": "Synthetic per-workspace rate limit",
+  "object": "error",
+  "status": 429
+}

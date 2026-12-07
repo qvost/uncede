@@ -1,0 +1,13 @@
+{
+  "has_more": false,
+  "next_cursor": null,
+  "object": "list",
+  "property_item": {
+    "id": "cust",
+    "next_url": null,
+    "relation": {},
+    "type": "relation"
+  },
+  "results": [],
+  "type": "property_item"
+}

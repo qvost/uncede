@@ -1,0 +1,19 @@
+[package]
+name = "uncede-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+default-run = "uncede"
+
+[[bin]]
+name = "uncede"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+uncede-artifact.workspace = true
+uncede-capture.workspace = true
+uncede-check.workspace = true
+uncede-migrate.workspace = true

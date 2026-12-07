@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/artifact", "crates/capture", "crates/check", "crates/migrate", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Shaligram Labs"]
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+fs2 = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+uncede-artifact = { path = "crates/artifact" }
+uncede-capture = { path = "crates/capture" }
+uncede-check = { path = "crates/check" }
+uncede-migrate = { path = "crates/migrate" }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.dev]
+debug = 1

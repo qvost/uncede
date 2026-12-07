@@ -1,0 +1,17 @@
+[package]
+name = "uncede-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+fs2.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+url.workspace = true
+uuid.workspace = true
+uncede-artifact.workspace = true
