@@ -20,6 +20,13 @@ from fault_controls import FaultProxy, creation_claim_binding, journal_metadata,
 from offline_control import execute as execute_offline_restore
 from extended_controls import execute as execute_extended_controls
 from operational_controls import execute as execute_operational_controls
+from permission_controls import execute as execute_permission_controls
+from inventory_controls import execute as execute_inventory_controls
+from null_controls import execute as execute_null_controls
+from allocation_controls import execute as execute_allocation_controls
+from restart_controls import execute as execute_restart_controls
+from native_trace_controls import execute as execute_native_trace_controls
+from stale_trace_controls import execute as execute_stale_trace_controls
 from support import (ROOT, Evidence, Grist, SOURCE_CUSTOMERS, SOURCE_NORTH,
                      SOURCE_SOUTH, SOURCE_TASK, SOURCE_TASKS, encoded, file_sha,
                      host_metadata, independent_state, make_baseline,
@@ -44,7 +51,7 @@ def frozen_protocol():
 def absent_reason(case):
     category = case["category"]
     if case["id"] == "O01":
-        return "The runner can force-reload an imported document, but has no authorized whole-destination server restart path for this frozen case"
+        return "Full managed backend restart requires disposable workspace 4 and explicit matching lifecycle session and owner PID"
     if case["id"] == "O02":
         return "Clean isolated restore requires Uncede, native access, bwrap/iproute2 and explicit workspace 4 selection"
     if category == "offline":
@@ -56,15 +63,15 @@ def absent_reason(case):
     if case["id"] in {"R05", "R07"}:
         return "Required remote-effect fault injection, concurrent actor, dependency mutation or interruption evidence is not implemented here"
     if case["id"] == "V02":
-        return "No saved-finding submission surface exists in the public product interface; this exact omitted/unknown finding attack cannot be executed through the current CLI"
+        return "Finding inventory controls require the built checker validate_inventory example and a fresh frozen contract"
     if case["id"] == "V01":
         return "The runner has no independently instrumented destination-attempt path for both malformed and nonfinite public submissions; no zero-write claim is invented from unobserved CLI traffic"
     if case["id"] == "M08":
         return "This synthetic-source run has no new admissible real native source trace to bind to a different candidate state; synthetic traces and historical receipts cannot substitute"
     if case["id"] == "G01":
-        return "Migration rejects a null operand in the recognized doubling fragment. This runner does not replace successful null preservation with a manually authored destination or a missing-property control"
+        return "Explicit-null controls require a disposable native destination and explicit formula materialization"
     if case["id"] == "P05":
-        return "Both source enumeration and destination allocation permutations are not executed together by this runner"
+        return "Source enumeration and actual destination allocation permutations require a disposable native destination"
     return "This exact frozen scenario was not executed; available product evidence cannot replace it"
 
 
@@ -863,12 +870,14 @@ class SystemRun:
 
     def finish(self):
         evidence_class = "hybrid" if self.client and self.created else "synthetic_control"
+        retained_native_source = getattr(self, "retained_native_source_evidence", False)
         bundle = {"format_version": 1, "suite_sha256": file_sha(HERE / "suite.json"),
                   "system": {"name": self.name, "build": file_sha(self.cli) if self.name == "uncede"
                              else self.baseline_build},
                   "evidence_class": evidence_class, "cases": list(self.rows.values()),
-                  "scope": "Public development only. Synthetic source and actual native Grist destination when available.",
+                  "scope": "Public development only. Synthetic source controls and actual native Grist when available. A separately declared subset may use retained native source traces; the whole bundle remains hybrid.",
                   "native_source_access": False,
+                  "retained_native_source_evidence": retained_native_source,
                   "report_metric_comparability": "implemented" if self.name == "uncede" else "unavailable; no baseline preservation report",
                   "phase_error": self.phase_error}
         bundle = self.evidence.safe(bundle)
@@ -881,13 +890,14 @@ class SystemRun:
                         "http_errors_by_observer": self.client.errors if self.client else 0,
                         "cli_http_request_count": "R01/R02/R03 and the operational V01/R05/R07/P05 paths use scoped recorders. Other CLI traffic is not independently counted.",
                         "created_documents": self.created, "workspace": self.workspace,
-                        "cleanup": "Retained disposable synthetic fixture documents for inspection; no pre-existing document changed"}
+                        "cleanup": "Retained disposable fixture documents for inspection; no pre-existing document changed"}
         measurements_file = self.evidence.write("measurements.json", encoded(self.evidence.safe(measurements)) + b"\n", "raw_measurements")
         self.evidence.write("integrity.json", encoded({"format_version": 1,
             "files": self.evidence.entries.copy(), "credential_retention": "prohibited"}) + b"\n", "integrity_index")
         return {"system": self.name, "evidence_class": evidence_class,
                 "protocol_cases": scored["protocol_cases"], "protocol_assertions": scored["protocol_assertions"],
                 "native_qualified_cases": scored["native_qualified_cases"],
+                "retained_native_source_evidence": retained_native_source,
                 "created_documents": self.created, "phase_error": self.phase_error,
                 "files": [results_file, scored_file, measurements_file]}
 
@@ -901,6 +911,14 @@ def main():
     parser.add_argument("--systems", default=",".join(DEFAULT_SYSTEMS))
     parser.add_argument("--execute-disposable", action="store_true",
                         help="Grant destination creation and mutation only for this invocation's new fixture documents")
+    parser.add_argument("--inventory-validator", type=Path,
+                        help="Checker inventory example built with this CLI; copied into the retained tool package")
+    parser.add_argument("--stale-probe-driver", type=Path,
+                        help="Checker stale_probe example built with this CLI; copied into the retained tool package")
+    parser.add_argument("--restart-session", help="Explicit managed fixture session for the full backend restart case")
+    parser.add_argument("--restart-owner-pid", type=int, help="Stable harness PID owning the managed fixture")
+    parser.add_argument("--native-source-run", type=Path,
+                        help="Retained native fixture capture, frozen contract and admitted source traces; source service access stays disabled")
     args = parser.parse_args()
     os.umask(0o077)
     suite = frozen_protocol()
@@ -909,6 +927,13 @@ def main():
         parser.error("--systems must name distinct supported systems")
     if args.workspace <= 0:
         parser.error("--workspace must be positive")
+    if (args.restart_session is None) != (args.restart_owner_pid is None):
+        parser.error("--restart-session and --restart-owner-pid must be supplied together")
+    if args.restart_session is not None and (not args.execute_disposable or args.workspace != 4
+            or not args.restart_session or args.restart_owner_pid <= 1):
+        parser.error("restart requires disposable workspace 4 and a nonempty session with stable owner PID")
+    if args.native_source_run and not args.native_source_run.is_dir():
+        parser.error("--native-source-run must name an existing retained fixture run")
     out = args.out.resolve()
     permitted = (ROOT / ".uncede-work/benchmark-runs").resolve()
     if not out.is_relative_to(permitted) or out == permitted or out.exists():
@@ -916,6 +941,13 @@ def main():
     cli = args.cli.resolve()
     if not cli.is_file() or not os.access(cli, os.X_OK):
         parser.error("--cli must be an existing executable Uncede binary")
+    validator_selection = args.inventory_validator or os.environ.get("UNCEDE_INVENTORY_VALIDATOR")
+    validator = Path(validator_selection).resolve() if validator_selection else cli.parent / "examples/validate_inventory"
+    stale_driver = args.stale_probe_driver or cli.parent / "examples/stale_probe"
+    for explicit, helper, flag in ((validator_selection, validator, "--inventory-validator or UNCEDE_INVENTORY_VALIDATOR"),
+                                   (args.stale_probe_driver, stale_driver, "--stale-probe-driver")):
+        if explicit and not helper.is_file():
+            parser.error(flag + " must be an existing built checker example")
     token, base = os.environ.get("GRIST_API_KEY"), os.environ.get("GRIST_URL")
     live = bool(args.execute_disposable and token and base)
     out.mkdir(parents=True, mode=0o700)
@@ -926,8 +958,18 @@ def main():
     seed = read_json(HERE / "seed-workspace.json")
     fixture = prepare_fixture(out / "input-fixture", seed)
     top_evidence = Evidence(out, token)
+    validator_receipt = None
+    if validator.is_file():
+        validator_receipt = top_evidence.write("tool/examples/validate_inventory",
+                                              validator.read_bytes(), "checker_inventory_validator")
+        (out / validator_receipt["path"]).chmod(0o700)
+    stale_driver_receipt = None
+    if stale_driver.is_file():
+        stale_driver_receipt = top_evidence.write("tool/examples/stale_probe",
+                                                 stale_driver.read_bytes(), "checker_stale_probe_driver")
+        (out / stale_driver_receipt["path"]).chmod(0o700)
     implementation = []
-    for name in ("run.py", "support.py", "gap_controls.py", "extended_controls.py", "operational_controls.py", "offline_control.py", "fault_controls.py", "verify.py", "score.py", "suite.json", "seed-workspace.json", "provenance.json"):
+    for name in ("run.py", "support.py", "gap_controls.py", "extended_controls.py", "operational_controls.py", "offline_control.py", "fault_controls.py", "permission_controls.py", "inventory_controls.py", "null_controls.py", "allocation_controls.py", "native_trace_controls.py", "stale_trace_controls.py", "restart_controls.py", "verify.py", "score.py", "suite.json", "seed-workspace.json", "provenance.json"):
         implementation.append(top_evidence.write(Path("tool/implementation") / name,
                                                  (HERE / name).read_bytes(), "benchmark_implementation"))
     metadata = top_evidence.put("environment", {
@@ -936,14 +978,21 @@ def main():
         "suite_sha256": file_sha(HERE / "suite.json"), "workspace": args.workspace,
         "native_destination_enabled": live,
         "plan": "Observe equal-input behavior and checker controls. No performance or ranking decision is supported by this run.",
-        "native_source_evidence_available": False,
+        "native_source_evidence_available": args.native_source_run is not None,
+        "native_source_input": str(args.native_source_run.resolve()) if args.native_source_run else None,
+        "inventory_validator": validator_receipt,
+        "stale_probe_driver": stale_driver_receipt,
+        "managed_restart_opt_in": args.restart_session is not None,
         "implementation": implementation,
-        "authorization": "Only newly created synthetic fixture documents in the explicit workspace"}, "run_environment")
+        "authorization": "Only newly created disposable fixture documents in the explicit workspace"}, "run_environment")
     summaries = []
     for system in systems:
         directory = out / system
         directory.mkdir(mode=0o700)
         run = SystemRun(system, directory, suite, tool, base, token, args.workspace, live)
+        run.native_source_run = args.native_source_run.resolve() if args.native_source_run else None
+        run.inventory_validator = out / validator_receipt["path"] if validator_receipt else None
+        run.stale_probe_driver = out / stale_driver_receipt["path"] if stale_driver_receipt else None
         try:
             document = run.setup(fixture)
             if document:
@@ -955,7 +1004,16 @@ def main():
                 run.adversarial_artifacts(document)
                 run.recovery_controls()
                 execute_operational_controls(run, fixture)
+                execute_permission_controls(run, fixture)
+                execute_inventory_controls(run, fixture)
+                execute_null_controls(run, fixture)
+                execute_allocation_controls(run, fixture)
+                execute_native_trace_controls(run, fixture)
+                execute_stale_trace_controls(run, fixture)
                 run.offline_restore(document)
+                new_origin = execute_restart_controls(run, args.restart_session, args.restart_owner_pid)
+                if new_origin:
+                    base = new_origin
         except Exception as error:
             run.phase_error = run.evidence.safe(str(error))
             run.evidence.put("runner-error", {"error": run.phase_error,
@@ -969,7 +1027,8 @@ def main():
     summary = {"format_version": 1, "suite_sha256": file_sha(HERE / "suite.json"),
                "fixed_case_count": 39, "fixed_assertion_count": 92,
                "systems": summaries, "environment": metadata,
-               "native_source_evidence": False, "ranking_claim": None,
+               "native_source_evidence": any(s["retained_native_source_evidence"] for s in summaries),
+               "ranking_claim": None,
                "implementation_changed_during_execution": implementation_changed,
                "timing_claim": "No comparative performance claim. Timing values are diagnostic only.",
                "report_metrics": "Baseline reports are unavailable. Missing reports are not measured silent loss.",
@@ -977,7 +1036,7 @@ def main():
     summary_file = top_evidence.write("summary.json", encoded(summary) + b"\n", "benchmark_summary")
     top_evidence.write("summary.sha256", (summary_file["sha256"] + "\n").encode(), "summary_integrity")
     print(json.dumps({"summary": str(out / "summary.json"), "sha256": summary_file["sha256"],
-                      "native_destination_enabled": live, "native_source_evidence": False,
+                      "native_destination_enabled": live, "native_source_evidence": summary["native_source_evidence"],
                       "systems": [{k: v for k, v in s.items() if k != "files"} for s in summaries]}, indent=2))
     return 1 if implementation_changed or any(s["phase_error"] for s in summaries) else 0
 

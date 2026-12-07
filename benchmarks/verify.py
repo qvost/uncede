@@ -41,12 +41,15 @@ def verify(root):
     if len(cases) != 39 or sum(len(c["assertions"]) for c in cases) != 92:
         raise ValueError("public development denominator changed")
     suite_hash = file_sha(HERE / "suite.json")
-    if summary["suite_sha256"] != suite_hash or summary["native_source_evidence"] is not False:
-        raise ValueError("suite or synthetic source binding changed")
+    if summary["suite_sha256"] != suite_hash or type(summary["native_source_evidence"]) is not bool:
+        raise ValueError("suite or source disclosure is invalid")
     environment_path = verify_file(root, summary["environment"])
     environment = read_json(environment_path)
     for item in environment.get("implementation", []):
         verify_file(root, item)
+    for name in ("inventory_validator", "stale_probe_driver"):
+        if environment.get(name):
+            verify_file(root, environment[name])
     if file_sha(root / "tool/uncede") != environment["binary_sha256"]:
         raise ValueError("executed CLI bytes no longer match the environment receipt")
     fixture = read_json(root / "input-fixture/capture.json")
@@ -76,6 +79,13 @@ def verify(root):
             raise ValueError("fixture execution cannot become native source evidence")
         if len(bundle["cases"]) != 39 or bundle.get("native_source_access") is not False:
             raise ValueError("fixed case inventory or source authority changed")
+        retained_native = bundle.get("retained_native_source_evidence", False)
+        if (type(retained_native) is not bool
+                or retained_native != system.get("retained_native_source_evidence", False)
+                or retained_native and (name != "uncede"
+                    or not environment.get("native_source_evidence_available")
+                    or not environment.get("native_source_input"))):
+            raise ValueError("retained native source subset disclosure is inconsistent")
         recomputed = score(suite, suite_hash, bundle, directory)
         if recomputed != read_json(directory / "score.json"):
             raise ValueError("retained score differs from recomputed score")
@@ -85,6 +95,9 @@ def verify(root):
                         "protocol_cases": recomputed["protocol_cases"],
                         "protocol_assertions": recomputed["protocol_assertions"],
                         "native_qualified_cases": recomputed["native_qualified_cases"]})
+    if summary["native_source_evidence"] != any(
+            system.get("retained_native_source_evidence", False) for system in summary["systems"]):
+        raise ValueError("summary native source subset disclosure differs from its systems")
     return {"status": "bundle_integrity_and_scoring_verified",
             "summary_sha256": expected, "systems": results,
             "qualification": "Hashes establish retained byte identity, not independent native evidence admission"}
