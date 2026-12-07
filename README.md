@@ -1,14 +1,20 @@
 # Uncede
 
-Uncede moves a selected Notion database scope into self-hosted Grist, retains the original evidence, and independently checks declared behavior. It is a local-first project from Shaligram Labs.
+Uncede moves a selected Notion database scope into self-hosted Grist, keeps the original source evidence, and checks declared behavior independently. It is a local-first Rust CLI from Shaligram Labs.
 
-The Rust CLI implements capture, direct translation, a SQLite recovery journal, native Grist backup and restoration, and independent checking. The migration runtime uses fixed rules and has no LLM dependency.
+The migration runtime uses fixed translation rules and has no LLM dependency. It handles capture, direct translation, a SQLite recovery journal, native Grist backup and restoration, and independent checking.
 
-The first route supports plain text titles and rich text, numbers, checkboxes, relations with at most one observed target, and exact integer doubling with signed 32-bit inputs. Formula outputs use Grist's native `Numeric` type. Unsupported behavior remains blocked or explicitly disclosed.
+## What the bounded route supports
 
-The disposable native Notion route has run through capture, migration, paired edit checks, independent checker execution, backup, and restoration. The declared reference and formula checks passed. Source sharing remains explicitly unresolved. General Notion compatibility and benchmark leadership are unverified. See [verification status](docs/verification.md).
+The first route supports plain text titles and rich text, numbers, checkboxes, relations with at most one observed target, and exact integer doubling with signed 32-bit inputs. Formula outputs use Grist's native `Numeric` column type. Unsupported properties, multi-target relations, and general formulas remain blocked or explicitly disclosed.
 
-## Build and try a fixture
+## Current status and historical evidence
+
+For the historical `release09` build, the disposable native Notion route passed capture, migration, paired edit checks, standalone checker execution, backup, and restoration. That `release09` run passed the declared reference and formula checks while leaving source sharing unresolved. Fixes and performance work are currently in progress, so the `release09` results in [verification status](docs/verification.md) apply only to that historical build. They do not claim a new benchmark score, general Notion compatibility, or speedups for current builds.
+
+## Build and try a synthetic fixture
+
+The declared minimum Rust version in `Cargo.toml` is `1.89`, though `release09` builds used Rust `1.99.1` and `1.89` has not been independently exercised.
 
 ```sh
 cargo build --release --locked --workspace
@@ -23,13 +29,13 @@ target/release/uncede assess \
     --capture captures/demo --out runs/demo
 ```
 
-The declared minimum Rust version is 1.89. Current builds use Rust 1.99.1. The minimum version has not been independently exercised.
+`capture import` seals a reproducible fixture while keeping its synthetic provenance. `assess` reads that sealed capture and writes a frozen behavior contract and direct migration plan into the run directory. Use the exact same compiled executable for `assess` and `migrate`, because migration plans bind to the exact compiler build. Unsupported formulas block migration unless you pass `--materialize-unsupported-formulas` to `assess`, which discloses those outputs as frozen values with no recalculation claim.
 
-Assessment reads the sealed capture and writes a frozen contract and direct plan into the run directory. Use the same executable for assessment and migration because plans bind to the exact compiler build. Synthetic fixtures retain synthetic provenance.
+Before running `migrate`, set up destination credentials and isolation:
 
-Supply `GRIST_API_KEY` through the process environment. Select a dedicated workspace restricted to that credential's owner. Replace the example URL and workspace ID with the intended destination.
-
-Keep the new destination under exclusive control until migration or recovery finishes. No person or process may copy its run marker to another document or reassign its recovery alias. Uncede checks effective owner access, but those access checks cannot prove this assumption.
+- Pass `GRIST_API_KEY` through the process environment, never in command arguments or saved files. Use `--token-env` if you need a different environment variable name.
+- Point `--grist-url` at your self-hosted Grist server and choose a dedicated `--workspace` restricted to that credential's owner. Non-loopback destinations require HTTPS.
+- Keep each newly created destination document under exclusive control until migration or recovery finishes. No person or process may copy its run marker to another document or reassign its recovery alias. Uncede checks effective owner access, but access checks cannot prove exclusive control because aliases and markers are mutable metadata rather than server idempotency keys.
 
 ```sh
 target/release/uncede migrate \
@@ -38,11 +44,18 @@ target/release/uncede migrate \
 target/release/uncede check --run runs/demo
 ```
 
-`migrate` creates a new document and invokes the independent checker. Exit code `2` means the report is partial. Missing native source traces leave edit obligations unresolved even when captured values match. A blocked assessment exits with code `3`. Operational errors exit with code `1`.
+`migrate` creates a new private Grist document, writes the mapped schema and rows, and runs the independent checker.
 
-## Create a disposable Notion fixture
+Exit codes follow the outcome:
 
-Create an empty Notion test page and connect a test integration with read, insert, and update content permissions. Supply `NOTION_TOKEN` through the process environment. Keep tokens out of command arguments and saved files.
+- `0` means complete success, or a `checked` verdict from `migrate` or `check`.
+- `2` means `partial` from `check` or `migrate`, or an incomplete `notion probe` session. Missing native source traces leave edit obligations unresolved even when captured values match.
+- `3` means `assess` blocked the migration before destination writes.
+- `1` means an operational, artifact, or restoration error.
+
+## Run against a disposable Notion fixture
+
+To test with live Notion data, create an empty Notion test page and connect a test integration with read, insert, and update content permissions. Pass `NOTION_TOKEN` through the process environment and keep tokens out of command arguments and saved files.
 
 ```sh
 target/release/uncede notion setup \
@@ -60,11 +73,11 @@ target/release/uncede notion probe \
     --run runs/native --exclusive-disposable
 ```
 
-Setup creates two customers named Acme with distinct identities, one task linked to the second customer, and a native doubling formula. Its JSON output reports the authoritative database, data source, and record IDs returned by Notion. Source probes record the frozen steps and check restoration. They supply no evaluator or expected answers. See [native Notion fixture operations](tools/README-notion.md).
+`notion setup` requires `--exclusive-disposable` to authorize creating disposable test data under that empty page. It builds two Customers named `Acme` with distinct identities, one Task linked to the second customer, and a native doubling formula, then prints the database, data source, and record IDs returned by Notion. `notion probe` also requires `--exclusive-disposable`. It executes the frozen edit steps on that exact collector-created fixture and verifies that the original fields were restored before admitting source traces. Source probes contain no evaluator or expected answers. See [native Notion fixture operations](tools/README-notion.md).
 
-For an existing selected scope, use `capture notion --scope scope.json --out captures/team`. The scope contains `instance` and a `data_sources` array of explicit IDs. Ordinary capture performs bounded reads only.
+For an existing Notion scope, run bounded read-only capture with `capture notion --scope scope.json --out captures/team`, where `scope.json` defines `instance` and a `data_sources` array of explicit IDs.
 
-Destination probes require a separate existing, private disposable copy with matching contents. Ordinary `check` remains read-only.
+Ordinary `check` is read-only. To run destination edit probes, grant write access only to a separate, existing, owner-restricted Grist copy whose contents match the candidate:
 
 ```sh
 target/release/uncede check --run runs/native \
@@ -72,7 +85,7 @@ target/release/uncede check --run runs/native \
     --probe-copy '<disposable Grist document ID>'
 ```
 
-Repeat `--source-trace` for each applicable source trace. Destination-only observations remain distinct from verified source equivalence.
+Repeat `--source-trace` for each applicable source trace. Destination-only observations without admitted source traces remain distinct from verified source equivalence.
 
 ## Back up and restore
 
@@ -86,28 +99,37 @@ target/release/uncede restore \
 target/release/uncede check --run runs/restored
 ```
 
-The portable directory contains `document.grist` and the evidence bound by its manifest. It excludes the recovery journal, unreferenced objects, and separate checker reports. Keep reports separately when retaining an audit record.
+The portable backup directory holds `document.grist` and the evidence bound by its manifest. It excludes the SQLite recovery journal, unreferenced objects, and separate checker reports. Keep checker reports separately when retaining an audit record.
 
-Restoration imports a new private document with a fresh journal. It needs the backup and destination access. It requires neither Notion nor an LLM. Successful import is not a preservation verdict. Later owner edits may legitimately differ from the historical capture.
+`restore` imports the `.grist` file into a new private document with a fresh journal. It needs only the backup directory and destination Grist access, with neither Notion nor an LLM. A successful import is not a preservation verdict, since later owner edits can legitimately differ from the historical capture.
 
-A lost response when creating a migration document can be reconciled through its durable alias and bound run marker. Uncede checks the actual primary identity, scope, private access, pristine schema and data, and native history before adoption. This depends on the exclusive-control assumption above. Aliases and markers are mutable metadata, not server idempotency keys. If the primary ID was never received, a copied marker and reassigned alias can make a pristine replacement indistinguishable from the original document.
+## Exact current limits
 
-Missing or conflicting identity evidence stops recovery without another create request. Ambiguous backup imports and older journals without a creation claim also stop. The backup size limit is 512 MiB. Large-file behavior near that bound is unverified.
+- **Narrow schema and formula scope.** The first route translates plain text titles and rich text, numbers, checkboxes, single-target relations, and `prop("...") * 2` on signed 32-bit integers into Grist `Numeric` outputs. General Notion formulas, page bodies, rich text formatting, multi-target relations, source sharing, and arbitrary workspaces stay outside this route.
+- **Non-atomic source capture.** Capture uses bounded reads rather than an atomic workspace snapshot. Missing observations and detected drift stay unresolved or blocked.
+- **Conditional creation recovery.** When a create response is lost, recovery can reconcile the original document through its durable alias and bound run marker by checking primary identity, scope, private access, pristine schema and data, and native history. Because aliases and markers are mutable metadata, this relies on exclusive control of the destination. If the primary ID was never received, a copied marker and reassigned alias can make a pristine replacement indistinguishable from the original.
+- **Safe stops on ambiguity.** Missing or conflicting identity evidence stops recovery without another create request. Ambiguous backup imports and older journals without a creation claim also stop.
+- **Size and request bounds.** Portable backups are capped at 512 MiB, and behavior near that limit is unverified. Destination action bundles contain at most 10,000 rows and 1 MiB of serialized JSON. Migration splits larger bundles deterministically and re-checks each serialized request before sending. Oversized individual rows or schemas stop before destination requests, and source pagination does not set destination batch sizes.
 
-Destination action bundles contain at most 10,000 rows and 1 MiB of serialized JSON. Migration splits larger bundles deterministically and checks the actual request again before transmission. Oversized individual rows or schemas stop before destination requests. Source pagination does not set destination batch sizes.
+## Crates and verification links
 
-## Implementation and verification
+The workspace contains five crates:
 
-`artifact` defines shared evidence envelopes. `capture` retains source observations. `migrate` translates directly into Grist and recovers writes. `check` interprets source evidence independently and owns preservation findings. `cli` connects these modules.
+- `artifact` defines shared evidence envelopes.
+- `capture` retains bounded source observations.
+- `migrate` translates directly into Grist and recovers writes.
+- `check` interprets source evidence independently and owns preservation findings.
+- `cli` connects the modules.
 
-The checker has no capture or migration dependency. It can be built from only the artifact and checker sources. See [standalone checker build](tools/README-checker.md).
+The checker has no capture or migration dependency and builds from only `crates/artifact` and `crates/check`. See [standalone checker build](tools/README-checker.md).
 
-Focused tools operate against explicitly designated disposable resources:
+Focused scripts in `tools/` and `benchmarks/` target explicitly designated disposable resources:
 
-- [Native Grist integration](tools/README-native.md) checks edits, discarded responses, concurrent edits, and portable restoration.
-- [Native source controls](tools/README-source-controls.md) check healthy, wrong-reference, and frozen-formula destinations against retained actual Notion traces.
-- [CLI network denial](tools/README-offline.md) checks restoration and editing with no external route in the CLI process tree.
+- [Verification status](docs/verification.md) records the historical `release09` evidence and remaining open limits.
+- [Native Grist integration](tools/README-native.md) exercises edits, discarded responses, concurrent edits, and portable restoration.
+- [Native source controls](tools/README-source-controls.md) test healthy, wrong-reference, and frozen-formula destinations against retained Notion traces.
+- [CLI network denial](tools/README-offline.md) tests restoration and editing with no external route in the CLI process tree.
 - [Adversarial benchmarks](benchmarks/README.md) retain fixed denominators, baseline outputs, and raw evidence.
-- [Performance measurements](tools/README-perf.md) require equal work, excluded profiling, and repeated runs.
+- [Performance measurements](tools/README-perf.md) enforce equal work, excluded profiling, and repeated runs.
 
-The [architecture](docs/architecture.md), [type sketch](docs/type-sketch.md), and [rationale](docs/rationale.md) remain design references. Their proposed interfaces are not the CLI reference. [GLOSSARY.md](GLOSSARY.md) defines the domain terms. [Architecture review evidence](docs/review-evidence.md) records the earlier document-only task.
+Design references and domain definitions live in [architecture](docs/architecture.md), [type sketch](docs/type-sketch.md), [rationale](docs/rationale.md), [GLOSSARY.md](GLOSSARY.md), and [architecture review evidence](docs/review-evidence.md). Their proposed interfaces are design sketches rather than the CLI reference.
