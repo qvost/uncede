@@ -464,6 +464,7 @@ fn contract(capture: &SealedCapture) -> BehaviorContract {
         format_version: FORMAT_VERSION,
         capture: capture.root.clone(),
         inventory: vec![],
+        inputs: Default::default(),
         obligations: vec![
             Obligation {
                 id: "formula-actual-native-replies".into(),

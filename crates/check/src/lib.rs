@@ -87,6 +87,43 @@ pub fn freeze(store: &ObjectStore, capture: &Digest) -> Result<BehaviorContract>
     Ok(freeze_source(capture, &source))
 }
 
+/// Freeze the complete inventory with explicitly declared, bounded edit inputs.
+pub fn freeze_with_inputs(
+    store: &ObjectStore,
+    capture: &Digest,
+    inputs: &ContractInputs,
+) -> Result<BehaviorContract> {
+    inputs.validate()?;
+    let source = source::SourceData::read(store, capture)?;
+    freeze_source_with_inputs(capture, &source, inputs)
+}
+
+fn freeze_source_with_inputs(
+    capture: &Digest,
+    source: &source::SourceData,
+    inputs: &ContractInputs,
+) -> Result<BehaviorContract> {
+    inputs.validate()?;
+    let mut contract = freeze_source(capture, source);
+    contract.inputs = inputs.clone();
+    if let Some(value) = &inputs.reference_rename {
+        for obligation in &mut contract.obligations {
+            if obligation.id.starts_with("rename:")
+                && let Scenario::EditTrace { steps } = &mut obligation.scenario
+                && let Some(TraceStep::Edit {
+                    edit:
+                        Edit::SetField {
+                            value: edit_value, ..
+                        },
+                }) = steps.first_mut()
+            {
+                *edit_value = json!(value);
+            }
+        }
+    }
+    Ok(contract)
+}
+
 fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContract {
     let mut obligations = vec![
         capability("destination:owner_only", "owner_only", None, None, true),
@@ -378,6 +415,7 @@ fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContr
         capture: capture.clone(),
         obligations,
         inventory,
+        inputs: ContractInputs::default(),
     }
 }
 
@@ -400,11 +438,39 @@ fn capability(
     }
 }
 
+fn obligation_ids(contract: &BehaviorContract) -> Result<BTreeSet<&str>> {
+    let ids: BTreeSet<_> = contract.obligations.iter().map(|o| o.id.as_str()).collect();
+    ensure!(
+        ids.len() == contract.obligations.len(),
+        "duplicate obligation IDs"
+    );
+    Ok(ids)
+}
+
+/// Validate exact finding coverage, including optional obligations.
+/// This checks identifiers only. It does not admit evidence or issue a verdict.
+pub fn validate_finding_inventory<'a>(
+    contract: &BehaviorContract,
+    finding_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let expected = obligation_ids(contract)?;
+    let mut seen = BTreeSet::new();
+    for id in finding_ids {
+        ensure!(expected.contains(id), "unknown finding obligation: {id}");
+        ensure!(seen.insert(id), "duplicate finding obligation: {id}");
+    }
+    for id in expected {
+        ensure!(seen.contains(id), "missing finding for obligation: {id}");
+    }
+    Ok(())
+}
+
 /// Check original evidence and native destination reads. This never invokes migration.
 pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
     let started = now_ms();
+    obligation_ids(request.contract)?;
     let source = source::SourceData::read(request.store, request.capture)?;
-    let frozen = freeze_source(request.capture, &source);
+    let frozen = freeze_source_with_inputs(request.capture, &source, &request.contract.inputs)?;
     ensure!(
         serde_json::to_value(&frozen)? == serde_json::to_value(request.contract)?,
         "contract differs from the complete independently frozen obligation inventory"
@@ -419,15 +485,6 @@ pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
     request
         .connection
         .validate_destination(&request.candidate.destination)?;
-    let mut ids = BTreeSet::new();
-    ensure!(
-        request
-            .contract
-            .obligations
-            .iter()
-            .all(|o| ids.insert(&o.id)),
-        "duplicate obligation IDs"
-    );
     let observation = request
         .connection
         .observe(request.store, request.candidate)?;
@@ -478,10 +535,10 @@ pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
             evidence,
         });
     }
-    ensure!(
-        findings.len() == request.contract.obligations.len(),
-        "incomplete finding inventory"
-    );
+    validate_finding_inventory(
+        request.contract,
+        findings.iter().map(|finding| finding.obligation.as_str()),
+    )?;
     let verdict = if request
         .contract
         .obligations
@@ -1000,6 +1057,16 @@ fn check_capability(
     }
 }
 
+struct NegativeReferenceRenameAdmission {
+    candidate: Digest,
+    steps: Digest,
+}
+
+struct ReferenceRepresentationCounterexample {
+    evidence: serde_json::Value,
+    rename_admission: Option<NegativeReferenceRenameAdmission>,
+}
+
 fn reference_representation_counterexample(
     query: &Query,
     obligation: &Obligation,
@@ -1007,7 +1074,7 @@ fn reference_representation_counterexample(
     destination: &grist::ObservedDestination,
     map: &Correspondence<'_>,
     request: &EvaluateRequest<'_>,
-) -> Option<serde_json::Value> {
+) -> Option<ReferenceRepresentationCounterexample> {
     let Query::Reference { record, property } = query else {
         return None;
     };
@@ -1100,32 +1167,64 @@ fn reference_representation_counterexample(
         return None;
     }
     let target_mapping = map.tables.get(&target.data_source)?;
-    Some(json!({
-        "format_version": FORMAT_VERSION,
-        "kind": "reference_representation_counterexample",
-        "comparison": "retained_source_reference_vs_observed_destination_representation",
-        "execution": "no_edit_sequence_executed",
-        "capture": request.capture,
-        "source_origin": source.manifest.origin,
-        "obligation": obligation.id,
-        "declared_scenario": obligation.scenario,
-        "source_reference": { "record": record, "property": property, "target": target },
-        "candidate": request.candidate.destination,
-        "destination_cell": {
-            "table": table.destination_table,
-            "row": row,
-            "column": mapping.destination_column,
-            "column_type": column.kind,
-            "is_formula": column.is_formula,
-            "formula": column.formula,
-            "value": actual,
-            "required_column_type": format!("Ref:{}", target_mapping.destination_table)
+    let rename_admission = match &obligation.scenario {
+        Scenario::EditTrace { steps } => match steps.as_slice() {
+            [
+                TraceStep::Edit {
+                    edit:
+                        Edit::SetField {
+                            record: edited,
+                            property,
+                            value,
+                        },
+                },
+                TraceStep::Query { query: after },
+            ] if edited == target
+                && after == query
+                && value.is_string()
+                && target_table
+                    .properties
+                    .get(property)
+                    .is_some_and(|p| p.kind == "title") =>
+            {
+                Some(NegativeReferenceRenameAdmission {
+                    candidate: Digest::of(&serde_json::to_vec(request.candidate).ok()?),
+                    steps: Digest::of(&serde_json::to_vec(steps).ok()?),
+                })
+            }
+            _ => None,
         },
-        "correspondence_basis": "complete structural bijections, matching other captured fields, and fully validated target-table identities",
-        "state_before": destination.state_before,
-        "state_after": destination.state_after,
-        "receipts": destination.receipts
-    }))
+        _ => None,
+    };
+    Some(ReferenceRepresentationCounterexample {
+        rename_admission,
+        evidence: json!({
+            "format_version": FORMAT_VERSION,
+            "kind": "reference_representation_counterexample",
+            "comparison": "retained_source_reference_vs_observed_destination_representation",
+            "execution": "no_edit_sequence_executed",
+            "capture": request.capture,
+            "source_origin": source.manifest.origin,
+            "obligation": obligation.id,
+            "declared_scenario": obligation.scenario,
+            "source_reference": { "record": record, "property": property, "target": target },
+            "candidate": request.candidate.destination,
+            "destination_cell": {
+                "table": table.destination_table,
+                "row": row,
+                "column": mapping.destination_column,
+                "column_type": column.kind,
+                "is_formula": column.is_formula,
+                "formula": column.formula,
+                "value": actual,
+                "required_column_type": format!("Ref:{}", target_mapping.destination_table)
+            },
+            "correspondence_basis": "complete structural bijections, matching other captured fields, and fully validated target-table identities",
+            "state_before": destination.state_before,
+            "state_after": destination.state_after,
+            "receipts": destination.receipts
+        }),
+    })
 }
 
 fn check_trace(
@@ -1158,9 +1257,37 @@ fn check_trace(
                 map,
                 request,
             ) {
-                return match request.store.put_json(&counterexample) {
+                return match request.store.put_json(&counterexample.evidence) {
                     Ok(receipt) => {
                         evidence.push(receipt);
+                        if let (Some(session), Some(admission)) = (
+                            request.destination_probe,
+                            counterexample.rename_admission.as_ref(),
+                        ) {
+                            return match session.execute_reference_counterexample(
+                                request.store,
+                                request.candidate,
+                                source,
+                                map,
+                                steps,
+                                admission,
+                            ) {
+                                Ok(outcome) => {
+                                    evidence.push(outcome.receipt);
+                                    match outcome.result {
+                                        Ok(_) => changed(
+                                            "stored Text reference counterexample after an executed disposable rename and native query; the source-bound target was renamed, the task retained stored Text, and restoration was verified",
+                                        ),
+                                        Err(error) => unresolved(format!(
+                                            "negative reference rename could not establish bounded execution and restoration: {error}"
+                                        )),
+                                    }
+                                }
+                                Err(error) => unresolved(format!(
+                                    "negative reference rename preflight could not establish safe execution: {error}"
+                                )),
+                            };
+                        }
                         changed(
                             "structural reference representation counterexample: a completely observed source reference maps to a stored Text value, not a native reference; no edit sequence executed",
                         )
@@ -1198,6 +1325,19 @@ fn check_trace(
                     formula_gap.get_or_insert("formula fragment not independently supported");
                     continue;
                 }
+                if let Some(operand) = operand {
+                    let current = source
+                        .tables
+                        .get(&record.data_source)
+                        .and_then(|t| t.records.get(&record.id))
+                        .and_then(|r| r.fields.get(&operand.id))
+                        .and_then(|f| f.value.as_ref());
+                    if !matches!(current, Some(source::SourceValue::Scalar(v)) if source::int32(v).is_some())
+                    {
+                        formula_gap.get_or_insert("current formula operand is missing, null, or outside the declared integer domain");
+                        continue;
+                    }
+                }
                 let capability = check_capability(
                     "native_numeric_formula",
                     Some(&record.data_source),
@@ -1209,19 +1349,9 @@ fn check_trace(
                 if capability.0 == FindingStatus::Changed {
                     return capability;
                 }
-                let Some(operand) = operand else {
+                if operand.is_none() {
                     formula_gap.get_or_insert("formula fragment not independently supported");
                     continue;
-                };
-                let current = source
-                    .tables
-                    .get(&record.data_source)
-                    .and_then(|t| t.records.get(&record.id))
-                    .and_then(|r| r.fields.get(&operand.id))
-                    .and_then(|f| f.value.as_ref());
-                if !matches!(current, Some(source::SourceValue::Scalar(v)) if source::int32(v).is_some())
-                {
-                    formula_gap.get_or_insert("current formula operand is missing, null, or outside the declared integer domain");
                 }
             }
         }
@@ -1304,3 +1434,9 @@ fn check_trace(
     })();
     (outcome.0, outcome.1, evidence)
 }
+
+#[cfg(test)]
+mod null_operand_tests;
+
+#[cfg(test)]
+mod contract_input_tests;

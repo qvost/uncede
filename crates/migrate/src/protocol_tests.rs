@@ -127,6 +127,7 @@ fn fixture() -> Fixture {
         .put_json(&BehaviorContract {
             format_version: 1,
             capture: capture.clone(),
+            inputs: Default::default(),
             inventory: Vec::new(),
             obligations: vec![
                 Obligation {

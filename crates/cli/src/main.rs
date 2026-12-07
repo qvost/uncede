@@ -1,7 +1,7 @@
 mod output;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use output::{Output, emit};
 use std::{
     fs,
@@ -9,8 +9,8 @@ use std::{
     process::ExitCode,
 };
 use uncede_artifact::{
-    BehaviorContract, CandidateManifest, Digest, ObjectStore, SourceScope, SourceTraceEvidence,
-    read_reference, write_reference,
+    BehaviorContract, CandidateManifest, ContractInputs, Digest, ObjectStore, SourceScope,
+    SourceTraceEvidence, read_reference, write_reference,
 };
 use uncede_capture::{
     CaptureBounds, DisposableSourceSession, NotionCaptureRequest, NotionConnection,
@@ -18,7 +18,8 @@ use uncede_capture::{
 };
 use uncede_check::{DisposableDestinationSession, EvaluateRequest, GristReadConnection, Verdict};
 use uncede_migrate::{
-    AssessRequest, BackupRequest, GristConnection, MigrateRequest, RestoreRequest,
+    AssessRequest, BackupRequest, DestinationRowOrder, GristConnection, MigrateRequest,
+    RestoreRequest,
 };
 
 #[derive(Parser)]
@@ -33,6 +34,12 @@ struct Cli {
     pretty: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RowOrderArgument {
+    SourceId,
+    ReverseSourceId,
 }
 
 #[derive(Subcommand)]
@@ -61,6 +68,12 @@ enum Command {
         /// Disclose unsupported formulas as frozen values. Never certifies edit behavior.
         #[arg(long)]
         materialize_unsupported_formulas: bool,
+        /// Literal customer title used by the independently frozen rename probe.
+        #[arg(long)]
+        reference_rename: Option<String>,
+        /// Deterministic destination row allocation, bound into the plan.
+        #[arg(long, value_enum, default_value = "source-id")]
+        destination_row_order: RowOrderArgument,
     },
     /// Create or resume a private destination, then run independent read-only checking.
     Migrate {
@@ -394,7 +407,11 @@ fn run(cli: Cli) -> Result<u8> {
                 let store = ObjectStore::new(&run);
                 let digest = read_reference(&run.join("contract.ref"), "contract")?;
                 let contract: BehaviorContract = store.read_json(&digest)?;
-                let frozen = uncede_check::freeze(&sealed.store, &sealed.root)?;
+                let frozen = uncede_check::freeze_with_inputs(
+                    &sealed.store,
+                    &sealed.root,
+                    &contract.inputs,
+                )?;
                 ensure!(
                     serde_json::to_vec(&contract)? == serde_json::to_vec(&frozen)?,
                     "run contract differs from independent frozen obligations"
@@ -449,11 +466,17 @@ fn run(cli: Cli) -> Result<u8> {
             capture,
             out,
             materialize_unsupported_formulas,
+            reference_rename,
+            destination_row_order,
         } => {
             let sealed = open_capture(&capture)?;
-            let contract = uncede_check::freeze(&sealed.store, &sealed.root)?;
+            let contract = uncede_check::freeze_with_inputs(
+                &sealed.store,
+                &sealed.root,
+                &ContractInputs { reference_rename },
+            )?;
             let contract_ref = Digest::of(&serde_json::to_vec(&contract)?);
-            let assessment = uncede_migrate::assess_frozen(
+            let assessment = uncede_migrate::assess_frozen_with_allocation(
                 AssessRequest {
                     capture_store: capture,
                     capture: sealed.root,
@@ -462,6 +485,10 @@ fn run(cli: Cli) -> Result<u8> {
                     materialize_unsupported_formulas,
                 },
                 &contract,
+                match destination_row_order {
+                    RowOrderArgument::SourceId => DestinationRowOrder::SourceId,
+                    RowOrderArgument::ReverseSourceId => DestinationRowOrder::ReverseSourceId,
+                },
             )?;
             emit(
                 &Output::Assess {
@@ -572,6 +599,49 @@ mod tests {
             ])
             .unwrap()
             .pretty
+        );
+    }
+
+    #[test]
+    fn assessment_accepts_declared_probe_input_and_allocation() {
+        let cli = Cli::try_parse_from([
+            "uncede",
+            "assess",
+            "--capture",
+            "capture",
+            "--out",
+            "run",
+            "--reference-rename",
+            "South renamed",
+            "--destination-row-order",
+            "reverse-source-id",
+        ])
+        .unwrap();
+        let Command::Assess {
+            reference_rename,
+            destination_row_order,
+            ..
+        } = cli.command
+        else {
+            panic!("expected assessment");
+        };
+        assert_eq!(reference_rename.as_deref(), Some("South renamed"));
+        assert!(matches!(
+            destination_row_order,
+            RowOrderArgument::ReverseSourceId
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "uncede",
+                "assess",
+                "--capture",
+                "capture",
+                "--out",
+                "run",
+                "--destination-row-order",
+                "random",
+            ])
+            .is_err()
         );
     }
 }

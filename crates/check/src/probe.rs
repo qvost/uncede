@@ -1,5 +1,5 @@
 use crate::{
-    Correspondence,
+    Correspondence, NegativeReferenceRenameAdmission,
     grist::GristReadConnection,
     source::{self, SourceData, SourceValue},
 };
@@ -10,6 +10,11 @@ use uncede_artifact::*;
 pub(crate) struct ProbeOutcome {
     pub(crate) receipt: Digest,
     pub(crate) result: Result<Option<String>, String>,
+}
+
+enum ProbeAdmission<'a> {
+    CompleteIdentity(Option<&'a [SourceValue]>),
+    NegativeReferenceRename(&'a NegativeReferenceRenameAdmission),
 }
 
 /// An explicitly authorized, separately validated disposable destination copy.
@@ -77,6 +82,48 @@ impl DisposableDestinationSession {
         steps: &[TraceStep],
         expected: Option<&[SourceValue]>,
     ) -> Result<ProbeOutcome> {
+        self.execute_admitted(
+            store,
+            candidate,
+            source,
+            map,
+            steps,
+            ProbeAdmission::CompleteIdentity(expected),
+        )
+    }
+
+    pub(crate) fn execute_reference_counterexample(
+        &self,
+        store: &ObjectStore,
+        candidate: &CandidateManifest,
+        source: &SourceData,
+        map: &Correspondence<'_>,
+        steps: &[TraceStep],
+        admission: &NegativeReferenceRenameAdmission,
+    ) -> Result<ProbeOutcome> {
+        self.execute_admitted(
+            store,
+            candidate,
+            source,
+            map,
+            steps,
+            ProbeAdmission::NegativeReferenceRename(admission),
+        )
+    }
+
+    fn execute_admitted(
+        &self,
+        store: &ObjectStore,
+        candidate: &CandidateManifest,
+        source: &SourceData,
+        map: &Correspondence<'_>,
+        steps: &[TraceStep],
+        admission: ProbeAdmission<'_>,
+    ) -> Result<ProbeOutcome> {
+        let (expected, negative_rename) = match admission {
+            ProbeAdmission::CompleteIdentity(expected) => (expected, None),
+            ProbeAdmission::NegativeReferenceRename(admission) => (None, Some(admission)),
+        };
         ensure!(
             candidate.destination.base_url == self.original.base_url
                 && candidate.destination.document_id == self.original.document_id,
@@ -110,10 +157,20 @@ impl DisposableDestinationSession {
             current_copy.fingerprint()? == self.initial_fingerprint,
             "disposable probe initial state is not the admitted candidate state"
         );
-        ensure!(
-            map.identity_valid && map.errors.is_empty() && map.gaps.is_empty(),
-            "identity correspondence must be fully valid before any disposable edit"
-        );
+        if let Some(admission) = negative_rename {
+            ensure!(
+                admission.candidate == Digest::of(&serde_json::to_vec(candidate)?)
+                    && admission.steps == Digest::of(&serde_json::to_vec(steps)?)
+                    && map.errors.is_empty()
+                    && map.gaps.is_empty(),
+                "negative reference admission does not bind this candidate and exact rename sequence"
+            );
+        } else {
+            ensure!(
+                map.identity_valid && map.errors.is_empty() && map.gaps.is_empty(),
+                "identity correspondence must be fully valid before any disposable edit"
+            );
+        }
         let initial_revision = current_copy
             .state_before
             .as_deref()
@@ -123,6 +180,7 @@ impl DisposableDestinationSession {
         let mut receipts = current_original.receipts.clone();
         receipts.extend(current_copy.receipts.clone());
         let mut queries = Vec::new();
+        let mut edit_observations = Vec::new();
         let mut undo = Vec::new();
         let mut skipped_edits = Vec::new();
         let mut forward_writes = 0u64;
@@ -205,6 +263,27 @@ impl DisposableDestinationSession {
                             value,
                             &mut receipts,
                         )?;
+                        if negative_rename.is_some() {
+                            let actual = self.read_cell(
+                                store,
+                                &table.destination_table,
+                                row,
+                                &mapping.destination_column,
+                                &mut receipts,
+                            )?;
+                            let TraceStep::Edit {
+                                edit: Edit::SetField { value, .. },
+                            } = action
+                            else {
+                                bail!("negative reference proof admitted a non-scalar rename")
+                            };
+                            ensure!(
+                                source::same_scalar(&actual, value),
+                                "negative reference rename was not observed natively"
+                            );
+                            edit_observations
+                                .push(serde_json::json!({"edit":edit,"actual":actual}));
+                        }
                     }
                     TraceStep::Query { query } => {
                         let step = query_index;
@@ -352,11 +431,12 @@ impl DisposableDestinationSession {
         let receipt = store.put_json(&serde_json::json!({
             "format_version":FORMAT_VERSION,
             "kind":"destination_probe_trace",
-            "comparison":if expected.is_some() {"admitted_native_source_trace"} else {"destination_observation_only"},
+            "comparison":if negative_rename.is_some() {"reference_representation_counterexample"} else if expected.is_some() {"admitted_native_source_trace"} else {"destination_observation_only"},
             "candidate":candidate.destination,
             "disposable_document":self.copy.document_id,
             "steps":steps,
             "queries":queries,
+            "edit_observations":edit_observations,
             "skipped_edits":skipped_edits,
             "forward_writes":forward_writes,
             "restoration_writes":restoration_writes,

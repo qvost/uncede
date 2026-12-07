@@ -387,6 +387,7 @@ fn materialized_formula_query_is_disproved_even_when_a_later_query_is_plain_data
         capture: fixture.trace.capture.clone(),
         obligations: vec![],
         inventory: vec![],
+        inputs: Default::default(),
     };
     let connection = GristReadConnection::new("http://127.0.0.1:9", None).unwrap();
     let steps = vec![

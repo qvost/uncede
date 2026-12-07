@@ -9,7 +9,7 @@ mod lower;
 mod numeric;
 
 pub use grist::GristConnection;
-pub use lower::{Column, ColumnKind, DesiredRow, Plan, PlannedTable};
+pub use lower::{Column, ColumnKind, DesiredRow, DestinationRowOrder, Plan, PlannedTable};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,15 @@ pub fn assess(request: AssessRequest) -> Result<Assessment> {
 
 /// Accepts an independently frozen contract without modifying sealed source evidence.
 pub fn assess_frozen(request: AssessRequest, contract: &BehaviorContract) -> Result<Assessment> {
+    assess_frozen_with_allocation(request, contract, DestinationRowOrder::SourceId)
+}
+
+/// Binds an explicit destination row allocation to the reconstructible migration plan.
+pub fn assess_frozen_with_allocation(
+    request: AssessRequest,
+    contract: &BehaviorContract,
+    destination_row_order: DestinationRowOrder,
+) -> Result<Assessment> {
     ensure!(
         Digest::of(&serde_json::to_vec(contract)?) == request.contract,
         "supplied contract differs from its digest"
@@ -64,6 +73,7 @@ pub fn assess_frozen(request: AssessRequest, contract: &BehaviorContract) -> Res
         request.capture.clone(),
         request.contract.clone(),
         request.materialize_unsupported_formulas,
+        destination_row_order,
     )?;
     let digest = store.put_json(&plan)?;
     ensure_reference(
@@ -98,6 +108,7 @@ pub fn load_plan(run_dir: &Path, digest: &Digest) -> Result<Plan> {
         plan.capture.clone(),
         plan.contract.clone(),
         plan.materialize_unsupported_formulas,
+        plan.destination_row_order,
     )?;
     ensure!(
         serde_json::to_vec(&plan)? == serde_json::to_vec(&reconstructed)?,

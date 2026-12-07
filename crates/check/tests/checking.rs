@@ -464,7 +464,7 @@ fn wrong_same_name_target_is_detected_from_actual_reference_identity() {
 }
 
 #[test]
-fn display_text_is_a_structural_reference_counterexample_without_executing_edits() {
+fn display_text_reference_rename_executes_only_with_a_disposable_copy() {
     for grant_disposable_copy in [false, true] {
         let fixture = Fixture::new(json!(3), json!(6), false);
         let server = HttpControl::new(Options {
@@ -500,7 +500,12 @@ fn display_text_is_a_structural_reference_counterexample_without_executing_edits
         for id in ["rename:tasks:T1:customer", "reassign:tasks:T1:customer"] {
             let finding = finding(&evaluation, id);
             assert_eq!(finding.status, FindingStatus::Changed);
-            assert!(finding.detail.contains("no edit sequence executed"));
+            let executed = grant_disposable_copy && id.starts_with("rename:");
+            assert!(finding.detail.contains(if executed {
+                "executed disposable rename"
+            } else {
+                "no edit sequence executed"
+            }));
             let artifact = finding.evidence.iter().find_map(|key| {
                 let value: Value = fixture.store.read_json(key).unwrap();
                 (value["kind"] == "reference_representation_counterexample").then_some(value)
@@ -517,10 +522,30 @@ fn display_text_is_a_structural_reference_counterexample_without_executing_edits
             assert_eq!(artifact["destination_cell"]["value"], "Acme");
             assert_eq!(artifact["state_before"], artifact["state_after"]);
             assert!(!artifact["receipts"].as_array().unwrap().is_empty());
-            assert!(finding.evidence.iter().all(|key| {
+            let trace = finding.evidence.iter().find_map(|key| {
                 let value: Value = fixture.store.read_json(key).unwrap();
-                value["kind"] != "destination_probe_trace"
-            }));
+                (value["kind"] == "destination_probe_trace").then_some(value)
+            });
+            if executed {
+                let trace = trace.expect(
+                    "the negative rename must retain actual query and restoration evidence",
+                );
+                assert_eq!(
+                    trace["comparison"],
+                    "reference_representation_counterexample"
+                );
+                assert_eq!(trace["forward_writes"], 1);
+                assert_eq!(trace["restoration_writes"], 1);
+                assert_eq!(
+                    trace["edit_observations"][0]["actual"],
+                    "Uncede reference rename probe"
+                );
+                assert_eq!(trace["queries"][0]["actual"], "Acme");
+                assert!(trace["validation_error"].is_null());
+                assert!(trace["run_error"].is_null());
+            } else {
+                assert!(trace.is_none());
+            }
         }
         assert_eq!(
             finding(&evaluation, "edits:tasks:T1:double").status,
@@ -528,7 +553,10 @@ fn display_text_is_a_structural_reference_counterexample_without_executing_edits
             "global identity validation must still prevent unrelated edit probes"
         );
         assert_eq!(evaluation.verdict(), Verdict::Partial);
-        assert_eq!(server.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            server.writes.load(Ordering::Relaxed),
+            if grant_disposable_copy { 2 } else { 0 }
+        );
     }
 }
 
@@ -603,6 +631,13 @@ fn incomplete_or_mismatched_correspondence_cannot_mint_structural_reference_evid
             _ => {}
         }
         let connection = GristReadConnection::new(&server.base, None).unwrap();
+        let probe = DisposableDestinationSession::authorize_copy(
+            &fixture.store,
+            connection.clone(),
+            &candidate,
+            "explicit-negative-copy",
+        )
+        .ok();
         let evaluation = evaluate(EvaluateRequest {
             store: &fixture.store,
             capture: &fixture.capture,
@@ -610,7 +645,7 @@ fn incomplete_or_mismatched_correspondence_cannot_mint_structural_reference_evid
             candidate: &candidate,
             connection: &connection,
             source_traces: &[],
-            destination_probe: None,
+            destination_probe: probe.as_ref(),
         })
         .unwrap();
         let reference_findings: Vec<_> = evaluation

@@ -16,10 +16,26 @@ pub struct Plan {
     pub contract: Digest,
     pub compiler: String,
     pub rules: String,
+    #[serde(default, skip_serializing_if = "DestinationRowOrder::is_default")]
+    pub destination_row_order: DestinationRowOrder,
     pub materialize_unsupported_formulas: bool,
     pub blockers: Vec<String>,
     pub disclosures: Vec<String>,
     pub tables: Vec<PlannedTable>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationRowOrder {
+    #[default]
+    SourceId,
+    ReverseSourceId,
+}
+
+impl DestinationRowOrder {
+    fn is_default(&self) -> bool {
+        *self == Self::SourceId
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -529,6 +545,7 @@ pub fn lower(
     capture_ref: Digest,
     contract_ref: Digest,
     materialize: bool,
+    destination_row_order: DestinationRowOrder,
 ) -> Result<Plan> {
     let capture: CaptureManifest = store.read_json(&capture_ref)?;
     capture.validate(store)?;
@@ -562,6 +579,7 @@ pub fn lower(
             )
         ),
         rules: "notion-grist-bounded-v1-numeric-double".into(),
+        destination_row_order,
         materialize_unsupported_formulas: materialize,
         blockers: decoded.blockers,
         disclosures: capture
@@ -592,10 +610,13 @@ pub fn lower(
     let row_ids: BTreeMap<_, _> = sources
         .iter()
         .flat_map(|t| {
-            t.rows
-                .keys()
-                .enumerate()
-                .map(|(i, id)| ((t.id.clone(), id.clone()), i as i64 + 1))
+            t.rows.keys().enumerate().map(|(i, id)| {
+                let row = match destination_row_order {
+                    DestinationRowOrder::SourceId => i + 1,
+                    DestinationRowOrder::ReverseSourceId => t.rows.len() - i,
+                };
+                ((t.id.clone(), id.clone()), row as i64)
+            })
         })
         .collect();
     for source in &sources {
@@ -694,18 +715,25 @@ pub fn lower(
                                 .iter()
                                 .find(|p| p.name == name && p.kind == "number")
                         });
-                        if let Some(operand) = operand {
+                        let operand = if let Some(operand) = operand {
+                            let mut supported = true;
                             for row in source.rows.values() {
                                 let value = scalar(
                                     field(row, &operand.id)
                                         .context("formula operand is unobserved")?,
                                     "number",
                                 )?;
-                                ensure!(
-                                    crate::numeric::int32(&value).is_some(),
-                                    "formula operand outside declared exact integer domain"
-                                );
+                                supported &= crate::numeric::int32(&value).is_some();
                             }
+                            ensure!(
+                                supported || materialize,
+                                "formula operand outside declared exact integer domain"
+                            );
+                            supported.then_some(operand)
+                        } else {
+                            None
+                        };
+                        if let Some(operand) = operand {
                             ColumnKind::Double {
                                 operand: columns[&operand.id].clone(),
                             }

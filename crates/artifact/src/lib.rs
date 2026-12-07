@@ -502,6 +502,36 @@ pub struct BehaviorContract {
     pub capture: Digest,
     pub obligations: Vec<Obligation>,
     pub inventory: Vec<FeatureInventoryItem>,
+    #[serde(default, skip_serializing_if = "ContractInputs::is_default")]
+    pub inputs: ContractInputs,
+}
+
+/// Literal edit inputs select a bounded scenario, never its expected answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractInputs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_rename: Option<String>,
+}
+
+impl ContractInputs {
+    pub fn is_default(&self) -> bool {
+        self.reference_rename.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(value) = &self.reference_rename
+            && (value.trim().is_empty()
+                || value.len() > 1024
+                || value.chars().count() > 256
+                || value.chars().any(char::is_control))
+        {
+            return Err(ArtifactError::Invalid(
+                "reference rename must contain 1..=256 characters, at most 1024 bytes, and no control characters".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

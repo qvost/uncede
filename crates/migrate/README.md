@@ -6,8 +6,9 @@
 
 | Operation | Result |
 | --- | --- |
-| `assess(AssessRequest)` | Stores the evidence, frozen contract, deterministic plan, blockers, and disclosures in a local run directory. |
-| `load_plan(run_dir, digest)` | Reconstructs the plan from original evidence and rejects a different stored target program or compiler fingerprint. |
+| `assess(AssessRequest)` | Stores the evidence, frozen contract, deterministic plan (`DestinationRowOrder::SourceId`), blockers, and disclosures in a local run directory. |
+| `assess_frozen_with_allocation(AssessRequest, &BehaviorContract, DestinationRowOrder)` | Binds an explicit deterministic row order (`SourceId` or `ReverseSourceId`) into the reconstructible plan without modifying sealed source evidence. |
+| `load_plan(run_dir, digest)` | Reconstructs the plan from original evidence using the stored allocation order and rejects a different stored target program, allocation order, or compiler fingerprint. |
 | `migrate_candidate(MigrateRequest)` | Creates or resumes the run's new isolated document and returns an unevaluated `CandidateResult`. |
 | `backup(BackupRequest)` | Downloads a native `.grist` SQLite file, checks stable destination observations and SQLite integrity, and returns a `BackupManifest` digest. |
 | `restore_backup(RestoreRequest)` | Imports that backup into a new isolated document and copies its evidence graph to a new local run directory. |
@@ -18,9 +19,9 @@
 
 The initial route supports plain title and rich text values, numbers, checkboxes, single references between captured tables, and the reviewed formula `prop("Number property") * 2`.
 
-Formula operands must contain integers in the signed 32-bit domain at capture. The destination formula uses `Numeric`, including when the source input is an integer. The compiler emits its own formula template and generated column identifiers.
+Every formula operand row must contain an integer in the signed 32-bit domain at capture. A `null` or out-of-domain operand fails that integer-domain check, marks the formula property `Omitted`, and blocks migration if required by the frozen contract unless `--materialize-unsupported-formulas` (`materialize_unsupported_formulas`) is set explicitly. With explicit materialization, `null` and numeric captured formula results map to `ColumnKind::Numeric` with `Disposition::Materialized` and no recalculation claim. The active doubling formula also uses `Numeric`, including when the source input is an integer. The compiler emits its own formula template and generated column identifiers.
 
-Mappings retain source data source, property, and record IDs. Distinct source rows retain distinct dense destination row IDs even when their displayed names match. Relations resolve by source identity. Required relations with uncaptured targets block migration.
+Mappings retain source data source, property, and record IDs. `DestinationRowOrder::SourceId` assigns dense row IDs `1..=N` in source record order; `DestinationRowOrder::ReverseSourceId` reverses those dense destination row IDs (`N..=1`) while keeping distinct source rows bound to their own identities even when displayed names match. Relations resolve by source identity. Required relations with uncaptured targets block migration.
 
 Unsupported formula materialization requires an explicit request and records a `Materialized` disposition. The retained value carries no recalculation claim. Other unsupported fields receive an `Omitted` disposition and a reason. An unsupported field required by the frozen contract blocks writes.
 
@@ -32,7 +33,7 @@ The write sequence creates tables, adds reference columns, inserts rows with exp
 
 Reference updates use native `BulkAddOrUpdateRecord` with the previously observed row fields as predicates, `add=false`, and `on_many=none`. A racing owner edit prevents the affected row from matching. Unexpected state changes stop the run and preserve the edit.
 
-Document creation and backup import have no established idempotency key. The journal records intent before either request. If the response is lost before an authoritative document ID is stored, the run stops as ambiguous. A repeated command does not create another document.
+Document creation and backup import have no server idempotency key. The journal records intent before either request, and neither a pending create nor a pending backup import is repeated. On resume after a lost create response, recovery can adopt the original document only with positive, rechecked observations matching its bound alias, external marker, workspace and organization scope, owner access, and pristine initial state under the exclusive destination control premise. Otherwise, recovery stops unresolved without sending a duplicate create request. An interrupted backup import without a durable authoritative document ID remains ambiguous and stops.
 
 ## Destination isolation
 
@@ -52,4 +53,4 @@ Backup publication is atomic and refuses to overwrite an existing file. The SQLi
 
 The focused suite runs with `cargo test -p uncede-migrate --lib`. Strict linting runs with `cargo clippy -p uncede-migrate --all-targets -- -D warnings`.
 
-The HTTP fault fixtures are synthetic protocol tests. They cover lost responses, duplicate prevention, an edit between observation and reference writes, stale state, ambiguous creation, isolation, evidence reconstruction, and explicit materialization. They do not establish native Grist or Notion compatibility. Native integration receipts are retained separately by the project integration workflow.
+The HTTP fault fixtures are synthetic protocol tests. They cover lost responses, duplicate prevention, an edit between observation and reference writes, stale state, ambiguous creation, isolation, evidence reconstruction, destination row allocation order, null operand blocking and materialization, and explicit formula materialization. They do not establish native Grist or Notion compatibility. Native integration receipts are retained separately by the project integration workflow.
