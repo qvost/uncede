@@ -2,7 +2,7 @@
 """Run paired native-source controls on fresh restored Grist documents.
 
 Source evidence is read locally. This harness never contacts or edits Notion.
-Healthy, wrong-reference, and frozen-output cases each receive two new restores.
+Each healthy or deliberately broken case receives two new restores.
 The independent checker consumes original source traces in every case.
 """
 
@@ -33,6 +33,7 @@ MAX_TRACES = 32
 MAX_STEPS = 128
 MAX_ROWS = 1000
 MAX_TABLES = 8
+CASES = ("healthy", "wrong-reference", "frozen-formula", "plus-three-formula", "display-text-reference")
 
 
 def require(condition, message):
@@ -177,6 +178,7 @@ class Inputs:
         require(snapshot and any(o["id"] == formula_cap for o in self.contract["obligations"]), "control obligations are missing")
         return {"formula_query": query, "formula_edit_obligation": formula["obligation"], "formula_capability": formula_cap,
                 "reference_query": reference_query, "reference_snapshot": snapshot,
+                "reference_rename_obligation": rename["obligation"],
                 "original_customer": renamed["record"], "alternate_customer": reassigned["target"], "customer_title": renamed["property"]}
 
     def copy_trace_closure(self, destination):
@@ -402,6 +404,35 @@ def admitted_probe(run, finding, trace_key, steps, changed):
     return key
 
 
+def structural_reference_evidence(run, finding, inputs, candidate):
+    artifacts = [(key, object_json(run, key)) for key in finding["evidence"]]
+    artifacts = [(key, value) for key, value in artifacts if isinstance(value, dict)
+                 and value.get("kind") == "reference_representation_counterexample"]
+    require(len(artifacts) == 1, "structural finding lacks its distinct counterexample artifact")
+    key, value = artifacts[0]
+    selection = inputs.selection
+    query = selection["reference_query"]
+    trace = inputs.traces[selection["reference_rename_obligation"]][1]
+    mapped = cell(candidate, query["record"], query["property"])
+    observed = value.get("destination_cell", {})
+    require(value.get("execution") == "no_edit_sequence_executed"
+            and value.get("capture") == inputs.capture and value.get("source_origin") == "native"
+            and value.get("obligation") == trace["obligation"]
+            and value.get("declared_scenario") == {"type": "edit_trace", "steps": trace["steps"]}
+            and value.get("candidate") == candidate["destination"]
+            and value.get("source_reference") == {"record": query["record"], "property": query["property"], "target": selection["original_customer"]}
+            and tuple(observed.get(field) for field in ("table", "row", "column")) == mapped
+            and observed.get("column_type") == "Text" and observed.get("is_formula") is False
+            and isinstance(observed.get("value"), str)
+            and observed.get("required_column_type", "").startswith("Ref:")
+            and value.get("state_before") is not None and value["state_before"] == value.get("state_after")
+            and bool(value.get("receipts")), "structural reference artifact is incomplete or misbound")
+    require(not any(isinstance(item, dict) and item.get("kind") == "destination_probe_trace"
+                    for _, item in [(key, object_json(run, key)) for key in finding["evidence"]]),
+            "structural disproof must not be described as an executed edit probe")
+    return key
+
+
 class Harness:
     def __init__(self, args, inputs, recorder, native):
         self.args, self.inputs, self.recorder, self.native = args, inputs, recorder, native
@@ -483,11 +514,21 @@ class Harness:
             elif case == "wrong-reference":
                 target = self.inputs.selection["reference_snapshot"]
                 self.recorder.expect(f"{case}/{executable.name}: exact reference snapshot changed", code == 2 and actual["verdict"] == "partial" and statuses[target] == "changed", receipt)
+            elif case == "display-text-reference":
+                selection = self.inputs.selection
+                target = selection["reference_rename_obligation"]
+                self.recorder.expect(f"{case}/{executable.name}: text substitution changes the reference snapshot", statuses[selection["reference_snapshot"]] == "changed", receipt)
+                self.recorder.expect(f"{case}/{executable.name}: structural reference loss disproves the declared obligation", code == 2 and actual["verdict"] == "partial" and statuses[target] == "changed", receipt)
+                structural = structural_reference_evidence(run, findings[target], self.inputs, candidate)
+                self.recorder.expect(f"{case}/{executable.name}: finding explicitly discloses no executed edit sequence", "no edit sequence executed" in findings[target]["detail"], receipt)
+                self.recorder.write(f"{case}/{executable.name}-structural-evidence.json", {
+                    "artifact": structural, "execution": "no_edit_sequence_executed",
+                    "native_source_traces_present": True, "source_edit_trace_consumed_by_structural_finding": False})
             else:
                 selection = self.inputs.selection
                 self.recorder.expect(f"{case}/{executable.name}: all snapshots still match", all(statuses[o] == "matched" for o in snapshots), receipt)
                 self.recorder.expect(f"{case}/{executable.name}: Numeric formula metadata still passes", statuses[selection["formula_capability"]] == "matched", receipt)
-                self.recorder.expect(f"{case}/{executable.name}: admitted source edit trace detects frozen output", code == 2 and actual["verdict"] == "partial" and statuses[selection["formula_edit_obligation"]] == "changed", receipt)
+                self.recorder.expect(f"{case}/{executable.name}: admitted source edit trace detects incorrect recalculation", code == 2 and actual["verdict"] == "partial" and statuses[selection["formula_edit_obligation"]] == "changed", receipt)
                 key, trace = self.inputs.traces[selection["formula_edit_obligation"]]
                 probe_receipts.append(admitted_probe(run, findings[selection["formula_edit_obligation"]], key, trace["steps"], True))
             results.append({"executable": str(executable), "receipt": receipt, "evaluation": report["evaluation"], "statuses": statuses, "admitted_probe_receipts": probe_receipts})
@@ -522,7 +563,7 @@ class Harness:
                 expected = copy.deepcopy(observed["tables"])
                 expected[table]["rows"][str(row)][column] = alternate
                 self.recorder.expect(f"{name}/{current['destination']['document_id']}: only the declared identity changed", same_value(after["tables"], expected))
-            elif name == "frozen-formula":
+            elif name in ("frozen-formula", "plus-three-formula"):
                 query = selection["formula_query"]
                 table, row, column = cell(current, query["record"], query["property"])
                 value = observed["tables"][table]["rows"][str(row)][column]
@@ -530,13 +571,33 @@ class Harness:
                 require(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value), "initial formula output is not finite numeric data")
                 require(definition["type"] == "Numeric" and definition["isFormula"] is True and definition["formula"].strip(), "control requires a live Numeric destination formula")
                 require(all(same_value(fields[column], value) for fields in observed["tables"][table]["rows"].values()), "constant control would alter another initial row snapshot")
-                literal = json.dumps(value, allow_nan=False)
+                if name == "frozen-formula":
+                    literal = json.dumps(value, allow_nan=False)
+                else:
+                    trace = self.inputs.traces[selection["formula_edit_obligation"]][1]
+                    operand = next(step["edit"] for step in trace["steps"] if step["type"] == "edit")
+                    operand_table, operand_row, operand_column = cell(current, operand["record"], operand["property"])
+                    require((operand_table, operand_row) == (table, row), "plus-three control operand is not on the formula row")
+                    literal = "$" + operand_column + " + 3"
                 require(literal != definition["formula"].strip(), "formula is already the initial numeric constant")
                 after = self.native.mutate(current, observed, [["ModifyColumn", table, column, {"type": "Numeric", "isFormula": True, "formula": literal}]])
                 expected = copy.deepcopy(observed["tables"])
                 expected[table]["columns"][column].update(type="Numeric", isFormula=True, formula=literal)
                 self.recorder.expect(f"{name}/{current['destination']['document_id']}: only the Numeric formula expression changed", same_value(after["tables"], expected))
                 self.recorder.expect(f"{name}/{current['destination']['document_id']}: every native snapshot value is equal", same_value(initial_rows, {tid: data["rows"] for tid, data in after["tables"].items()}))
+            elif name == "display-text-reference":
+                query = selection["reference_query"]
+                table, row, column = cell(current, query["record"], query["property"])
+                customer_table, customer_row, title = cell(current, selection["original_customer"], selection["customer_title"])
+                display = observed["tables"][customer_table]["rows"][str(customer_row)][title]
+                require(isinstance(display, str) and observed["tables"][table]["columns"][column]["type"] == "Ref:" + customer_table, "display-text control needs an actual reference and text title")
+                after = self.native.mutate(current, observed, [
+                    ["ModifyColumn", table, column, {"type": "Text", "isFormula": False, "formula": ""}],
+                    ["UpdateRecord", table, row, {column: display}]])
+                expected = copy.deepcopy(observed["tables"])
+                expected[table]["columns"][column].update(type="Text", isFormula=False, formula="")
+                expected[table]["rows"][str(row)][column] = display
+                self.recorder.expect(f"{name}/{current['destination']['document_id']}: only the reference representation changed", same_value(after["tables"], expected))
         admitted = self.native.observe(candidate)
         admitted_probe = self.native.observe(probe_candidate)
         self.recorder.expect(f"{name}: pair remains equal after deliberate mutations", same_value(admitted["tables"], admitted_probe["tables"]))
@@ -546,6 +607,8 @@ class Harness:
         final_probe = self.native.observe(probe_candidate)
         self.recorder.expect(f"{name}: checking preserved candidate state and history", same_value(final, admitted))
         self.recorder.expect(f"{name}: checker restored probe data and schema", same_value(final_probe["tables"], admitted_probe["tables"]))
+        if name == "display-text-reference":
+            self.recorder.expect(f"{name}: structural checking made no probe writes", same_value(final_probe, admitted_probe))
         self.recorder.write(f"{name}/after-checking.json", {"candidate": final, "probe": final_probe})
 
 
@@ -650,16 +713,16 @@ def main():
     recorder.write("inputs.json", inputs.input_bindings)
     recorder.write("run.json", {"source": "retained native Notion observations and actual source edit traces", "destination": "fresh native Grist restorations", "workspace": 4,
         "executables": harness.hashes, "harness_sha256": digest(read_bytes(Path(__file__))), "controls": inputs.selection,
-        "limits": ["Scope is the exact retained source observations and executed declared sequences.", "Collectors and vendor-response provenance remain trusted; hashes do not authenticate vendors.", "No Notion or LLM request is made. Removing their child environment variables does not establish network denial.", "The frozen-output control keeps a native Numeric constant formula so metadata alone cannot detect it.", "All six owned documents are retained and closed through native force-reload. No unrelated document is addressed.", "No performance, held-out, or ranking claim."]})
+        "limits": ["Scope is the exact retained source observations and executed declared sequences.", "Collectors and vendor-response provenance remain trusted; hashes do not authenticate vendors.", "No Notion or LLM request is made. Removing their child environment variables does not establish network denial.", "Constant and plus-three controls retain native Numeric formulas and equal initial snapshot values.", "Owned document pairs are retained and closed through native force-reload. No unrelated document is addressed.", "No performance, held-out, or ranking claim."]})
     status, error = "passed", None
     try:
         profile = native.json("GET", "/api/profile/user")
         native.owner = profile.get("id")
         require(isinstance(native.owner, int) and not isinstance(native.owner, bool) and native.owner > 0 and profile.get("anonymous") is not True, "native owner is unobserved")
         private_access(native.json("GET", "/api/workspaces/4/access"), native.owner)
-        for case in ("healthy", "wrong-reference", "frozen-formula"):
+        for case in CASES:
             harness.case(case)
-        require(len(recorder.documents) == 6, "control run did not create six distinct owned native documents")
+        require(len(recorder.documents) == 2 * len(CASES), "control run did not create distinct owned pairs")
         require(Inputs(inputs.source, inputs.backup, args.source_trace).input_bindings == inputs.input_bindings, "immutable input dependencies changed during controls")
     except Exception as failure:
         status, error = "failed", {"type": type(failure).__name__, "message": str(failure)}
@@ -668,7 +731,7 @@ def main():
     if any(not item["closed"] for item in recorder.documents.values()):
         status = "failed"
     recorder.write("result.json", {"status": status, "error": error, "assertions": len(recorder.assertions), "documents": recorder.documents,
-        "scope": "native source traces against fresh native destination controls", "expected_documents": 6, "unresolved_restores": recorder.unresolved_restores,
+        "scope": "native source traces against fresh native destination controls", "expected_documents": 2 * len(CASES), "unresolved_restores": recorder.unresolved_restores,
         "checking": "original actual source traces; no compiler formula evaluator or proposed expected answers"})
     print(json.dumps({"status": status, "evidence": str(output), "assertions": len(recorder.assertions), "owned_documents": len(recorder.documents)}))
     return 0 if status == "passed" else 1

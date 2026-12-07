@@ -1,6 +1,6 @@
 # Native route performance measurement
 
-`perf_route.py` compares the complete local route with an automated native mapping recipe. Both systems receive identical raw synthetic source observations. Both pay for capture import, the same assessment, native reconstruction, and the same independent CLI checking implementation.
+`perf_route.py` compares the complete local route with an automated native mapping recipe. Both systems receive identical raw synthetic source observations. Both pay for capture import, the same assessment, native reconstruction, and the same independent CLI checking implementation. This recipe comparison remains distinct from `perf_compare.py`, which alternates two immutable `uncede` builds without recipe trials or historical timings.
 
 The baseline independently reads raw fixture bodies, allocates reverse identity mappings, writes native references, and uses the reviewed Numeric formula `$Estimate * 2`. It follows the mechanism inspected in `benchmarks/support.py`. It does not read Uncede's mapping plan or formula evaluator. It uses the plan digest only as an opaque required candidate-envelope field.
 
@@ -78,3 +78,36 @@ python3 tools/perf_route.py --summarize .uncede-work/performance/RUN --limiter-r
 The summary reports each system's median and range in milliseconds. It makes no speedup, held-out, or ranking claim. A profiler's time is never included among measured repetitions. A busy controller, missing server CPU attribution, different output, non-success response, untuned configuration, or unresolved limiter makes the comparison inconclusive.
 
 The executable hashes, input hashes, fixed recipe identifier, source text, native work counts, error counts, checker findings, actual table audits, and created document IDs remain in the private performance directory. These records support a bounded local measurement. They do not establish that Uncede is first in any market or benchmark.
+
+## Before/after build comparison with `perf_compare.py`
+
+`tools/perf_compare.py` compares two immutable `uncede` CLI and `exitcheck` pairs, `before` and `after`, on the same native deployment and workspace. It keeps `perf_route.py` recipe comparisons separate: no historical timings and no `native-mapped-recipe` trials enter `perf_compare.py`.
+
+Each side keeps its own paired `exitcheck` executable. Supply `GRIST_URL` and `GRIST_API_KEY` through the runtime environment, pass `--target-build-id` for the independently inspected native deployment, and write to a fresh `--out` directory:
+
+```sh
+python3 tools/perf_compare.py \
+  --before-cli '<path/to/before/uncede>' \
+  --before-checker '<path/to/before/exitcheck>' \
+  --after-cli target/release/uncede \
+  --after-checker target/release/exitcheck \
+  --workspace 5 \
+  --target-build-id '<immutable native deployment ID>' \
+  --out .uncede-work/performance/COMPARE
+```
+
+By default, `--sizes` is `100,1000,10000` with `tasks / 5` customers, and `--repetitions` is `5` (`1` runs an excluded profiling diagnostic only). Optional `--server-pid`, `--timeout` (default `1800`), and `--min-free-gib` (default `1.5`) behave as in `perf_route.py`. For each size, the script runs an excluded `before` then `after` profiling pair, then alternates five measured `before`/`after` pairs. Every trial uses a fresh run directory and fresh native document, checks executable hashes before and after each command, runs the full timed route (`capture import`, `assess`, `migrate`) through the accounting proxy, performs the outside-timer all-row native output audit and paired standalone `exitcheck` run, and closes its created documents via native `force-reload`. Any failed trial stops execution.
+
+`comparison.json` records `--target-build-id`, resolved `--before-cli`, `--before-checker`, `--after-cli`, and `--after-checker` paths and SHA-256 digests, `--workspace`, harness hashes, `platform`, `cores`, `load_average`, and host resource metadata (`cpu_models`, `python`, `memory`, `storage_bytes`, and `RLIMIT_CPU`/`RLIMIT_AS`/`RLIMIT_NOFILE`/`RLIMIT_FSIZE`).
+
+Create a limiter review JSON mapping each size to its excluded profile result hashes (`before/<size>/profile/0-uncede/result.json` and `after/<size>/profile/0-uncede/result.json`), a measured `limiter`, and `"tuned": true`, then summarize offline:
+
+```sh
+python3 tools/perf_compare.py \
+  --summarize .uncede-work/performance/COMPARE \
+  --limiter-review .uncede-work/performance/REVIEW.json
+```
+
+`--summarize` writes `summary.json` without contacting Grist. It emits `status: "inconclusive"` with exit code `2` and empty `measurements` until every size has five alternating successful measured pairs, matching trial and executable digests, zero timed HTTP errors, and a matching limiter review. When `status` is `"measured"` with exit code `0`, `summary.json` records `runs`, `median_ms`, `range_ms`, `median_child_cpu_seconds`, `median_stdout_bytes`, `timed_http_errors`, and `timed_requests` per `<size>/<system>`.
+
+For `release10`, `compare-final-01` compared the immutable `release09` and `release10` binaries across `6` excluded profiles and `30` measured trials (`36` full native row audits, `36` paired `exitcheck` runs, `108` verified phase receipts, `0` timed HTTP errors, and equal native request counts `119`, `119`, `131`). See [release10 verification](../docs/verification-release10.md) and [verification-release10.json](../docs/verification-release10.json) for exact medians, ranges, and limits. Because `release10` includes reporting fixes alongside compact buffered JSON stdout, runs share warm uncontrolled caches on one host, and small-size ranges overlap, these measurements do not isolate serialization alone or establish a held-out, external, or market ranking.

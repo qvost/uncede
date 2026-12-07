@@ -2,7 +2,7 @@
 
 `native_integration.py` drives the compiled Uncede CLI and a real self-hosted Grist server. It uses Python's standard library.
 
-The input is the explicitly synthetic Customers/Tasks capture in `crates/capture/tests/fixtures`. The destination requests use the actual native API. Passing this workflow does not establish native Notion compatibility, source edit behavior, or benchmark leadership.
+The input is the explicitly synthetic Customers/Tasks capture in `crates/capture/tests/fixtures`. The destination requests use the actual native API. Passing this workflow does not establish native Notion compatibility, source edit behavior, or benchmark leadership. Separate retained-Notion-trace controls in `tools/native_source_controls.py`, documented in [native source controls](README-source-controls.md), cover five paired cases including `plus-three-formula` and `display-text-reference`. The `release10` `source-controls-05` run passed `74` assertions across `10` documents using the retained 15-observation native Notion capture, with `display-text-reference` evaluated as a structural missing-`Ref:` disproof rather than an executed edit sequence.
 
 ## Run the workflow
 
@@ -17,6 +17,8 @@ python3 tools/native_integration.py --workspace 4
 Workspace `4` is the parent task's dedicated disposable fixture workspace. For another local fixture, pass its explicitly designated workspace ID. The script does not discover or select a workspace for you.
 
 `--cli` selects a compiled CLI. `--out` selects a new evidence directory. `--case` selects one case. The default runs the four row, edit, and restoration cases plus six creation recovery controls.
+
+`uncede` and standalone `exitcheck` write compact single-line JSON on `stdout` by default, with global `--pretty` available before or after the subcommand for indented output. Both serialize typed structs in field declaration order and stream through a 64 KiB buffer, so a stdout write or flush error exits `1` and can leave partial stdout, without changing persisted CAS object or `.ref` digests. `native_integration.py` checks CLI exit codes and parses `stdout` as JSON. Checker reporting fixes for `G06`, `G08`, and `D01` also change regenerated `BehaviorContract` digests for affected captures, so reassess affected older captures against current builds while preserving historical `release09` evidence and binaries untouched.
 
 Credentials remain in the runtime environment and request headers. They do not appear in arguments, evidence files, or logs. The script removes common source and LLM API environment variables from CLI subprocesses. That removal does not prove network denial.
 
