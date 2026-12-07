@@ -163,6 +163,16 @@ impl Fixture {
             created_ms: 2,
         }
     }
+
+    fn revise_capture(&mut self, mut revise: impl FnMut(&mut ObservationReceipt, &mut Value)) {
+        let mut manifest: CaptureManifest = self.store.read_json(&self.capture).unwrap();
+        for observation in &mut manifest.observations {
+            let mut body: Value = self.store.read_json(&observation.response.body).unwrap();
+            revise(observation, &mut body);
+            observation.response.body = self.store.put_json(&body).unwrap();
+        }
+        self.capture = self.store.put_json(&manifest).unwrap();
+    }
 }
 
 impl Drop for Fixture {
@@ -202,6 +212,7 @@ fn receipt(
 #[derive(Clone)]
 struct Options {
     reference: i64,
+    reference_text: Option<String>,
     formula: bool,
     estimate: Value,
     double: Value,
@@ -213,6 +224,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             reference: 2,
+            reference_text: None,
             formula: true,
             estimate: json!(3),
             double: json!(6.0),
@@ -292,7 +304,7 @@ impl HttpControl {
                 let document = path.split('/').nth(3).unwrap_or_default().to_owned();
                 let records = documents.entry(document.clone()).or_insert_with(|| json!({
                     "Customers":[{"id":1,"fields":{"Name":"Acme","Notes":"First customer","Active":false}},{"id":2,"fields":{"Name":"Acme","Notes":"Second customer","Active":true}}],
-                    "Tasks":[{"id":11,"fields":{"Name":"Prepare estimate","Customer":options.reference,"Estimate":options.estimate,"Double":options.double}}]
+                    "Tasks":[{"id":11,"fields":{"Name":"Prepare estimate","Customer":options.reference_text.as_ref().map_or(json!(options.reference), |text| json!(text)),"Estimate":options.estimate,"Double":options.double}}]
                 }));
                 let revision = revisions.entry(document).or_insert(1);
                 if method != "GET" {
@@ -336,7 +348,7 @@ impl HttpControl {
                 } else if path.ends_with("/Customers/columns") {
                     json!({"columns":[col("Name","Text",false,""),col("Notes","Text",false,""),col("Active","Bool",false,"")]})
                 } else if path.ends_with("/Tasks/columns") {
-                    json!({"columns":[col("Name","Text",false,""),col("Customer","Ref:Customers",false,""),col("Estimate","Int",false,""),col("Double","Numeric",options.formula,if options.formula {"$Estimate * 2"} else {""})]})
+                    json!({"columns":[col("Name","Text",false,""),col("Customer",if options.reference_text.is_some() {"Text"} else {"Ref:Customers"},false,""),col("Estimate","Int",false,""),col("Double","Numeric",options.formula,if options.formula {"$Estimate * 2"} else {""})]})
                 } else if path.ends_with("/Customers/records") {
                     json!({"records":records["Customers"]})
                 } else if path.ends_with("/Tasks/records") {
@@ -445,6 +457,188 @@ fn wrong_same_name_target_is_detected_from_actual_reference_identity() {
         finding(&evaluation, "snapshot:tasks:T1:customer").status,
         FindingStatus::Changed
     );
+    assert_eq!(
+        finding(&evaluation, "rename:tasks:T1:customer").status,
+        FindingStatus::Unresolved
+    );
+}
+
+#[test]
+fn display_text_is_a_structural_reference_counterexample_without_executing_edits() {
+    for grant_disposable_copy in [false, true] {
+        let fixture = Fixture::new(json!(3), json!(6), false);
+        let server = HttpControl::new(Options {
+            reference_text: Some("Acme".into()),
+            ..Default::default()
+        });
+        let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+        let candidate = fixture.candidate(&server.base, &contract);
+        let connection = GristReadConnection::new(&server.base, None).unwrap();
+        let probe = grant_disposable_copy.then(|| {
+            DisposableDestinationSession::authorize_copy(
+                &fixture.store,
+                connection.clone(),
+                &candidate,
+                "explicit-copy",
+            )
+            .unwrap()
+        });
+        let evaluation = evaluate(EvaluateRequest {
+            store: &fixture.store,
+            capture: &fixture.capture,
+            contract: &contract,
+            candidate: &candidate,
+            connection: &connection,
+            source_traces: &[],
+            destination_probe: probe.as_ref(),
+        })
+        .unwrap();
+        assert_eq!(
+            finding(&evaluation, "snapshot:tasks:T1:customer").status,
+            FindingStatus::Changed
+        );
+        for id in ["rename:tasks:T1:customer", "reassign:tasks:T1:customer"] {
+            let finding = finding(&evaluation, id);
+            assert_eq!(finding.status, FindingStatus::Changed);
+            assert!(finding.detail.contains("no edit sequence executed"));
+            let artifact = finding.evidence.iter().find_map(|key| {
+                let value: Value = fixture.store.read_json(key).unwrap();
+                (value["kind"] == "reference_representation_counterexample").then_some(value)
+            }).expect("structural counterexamples must retain their exact source and destination evidence");
+            assert_eq!(artifact["capture"], json!(fixture.capture));
+            assert_eq!(artifact["obligation"], id);
+            assert_eq!(artifact["execution"], "no_edit_sequence_executed");
+            assert_eq!(artifact["source_origin"], "synthetic");
+            assert_eq!(
+                artifact["source_reference"]["target"],
+                json!({"data_source":"customers","id":"C2"})
+            );
+            assert_eq!(artifact["destination_cell"]["column_type"], "Text");
+            assert_eq!(artifact["destination_cell"]["value"], "Acme");
+            assert_eq!(artifact["state_before"], artifact["state_after"]);
+            assert!(!artifact["receipts"].as_array().unwrap().is_empty());
+            assert!(finding.evidence.iter().all(|key| {
+                let value: Value = fixture.store.read_json(key).unwrap();
+                value["kind"] != "destination_probe_trace"
+            }));
+        }
+        assert_eq!(
+            finding(&evaluation, "edits:tasks:T1:double").status,
+            FindingStatus::Unresolved,
+            "global identity validation must still prevent unrelated edit probes"
+        );
+        assert_eq!(evaluation.verdict(), Verdict::Partial);
+        assert_eq!(server.writes.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn incomplete_or_mismatched_correspondence_cannot_mint_structural_reference_evidence() {
+    for case in [
+        "missing_property_mapping",
+        "unknown_source_mapping",
+        "duplicate_row_mapping",
+        "swapped_property_mapping",
+        "missing_actual_column",
+        "materialized_mapping",
+        "target_identity_mismatch",
+        "incomplete_source",
+        "incomplete_relation",
+        "unstable_destination",
+        "unreadable_destination",
+    ] {
+        let mut fixture = Fixture::new(json!(3), json!(6), case == "incomplete_source");
+        if case == "incomplete_relation" {
+            fixture.revise_capture(|observation, body| {
+                if matches!(&observation.kind, ObservationKind::Rows { data_source } if data_source == "tasks") {
+                    body["results"][0]["properties"]["Customer"]["has_more"] = json!(true);
+                }
+            });
+        }
+        let server = HttpControl::new(Options {
+            reference_text: Some("Acme".into()),
+            stale: case == "unstable_destination",
+            forbidden_records: case == "unreadable_destination",
+            ..Default::default()
+        });
+        let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+        let mut candidate = fixture.candidate(&server.base, &contract);
+        match case {
+            "missing_property_mapping" => candidate.tables[1]
+                .properties
+                .retain(|mapping| mapping.source_property != "customer"),
+            "unknown_source_mapping" => candidate.tables[1].source_data_source = "unknown".into(),
+            "duplicate_row_mapping" => candidate.tables[0].rows[1].destination_row = 1,
+            "swapped_property_mapping" => {
+                for mapping in &mut candidate.tables[1].properties {
+                    match mapping.source_property.as_str() {
+                        "title" => mapping.destination_column = "Customer".into(),
+                        "customer" => mapping.destination_column = "Name".into(),
+                        _ => {}
+                    }
+                }
+            }
+            "missing_actual_column" => {
+                candidate.tables[1]
+                    .properties
+                    .iter_mut()
+                    .find(|mapping| mapping.source_property == "customer")
+                    .unwrap()
+                    .destination_column = "Missing".into()
+            }
+            "materialized_mapping" => {
+                candidate.tables[1]
+                    .properties
+                    .iter_mut()
+                    .find(|mapping| mapping.source_property == "customer")
+                    .unwrap()
+                    .disposition = Disposition::Materialized {
+                    reason: "explicitly declared snapshot-only relation".into(),
+                };
+            }
+            "target_identity_mismatch" => {
+                candidate.tables[0].rows[0].destination_row = 2;
+                candidate.tables[0].rows[1].destination_row = 1;
+            }
+            _ => {}
+        }
+        let connection = GristReadConnection::new(&server.base, None).unwrap();
+        let evaluation = evaluate(EvaluateRequest {
+            store: &fixture.store,
+            capture: &fixture.capture,
+            contract: &contract,
+            candidate: &candidate,
+            connection: &connection,
+            source_traces: &[],
+            destination_probe: None,
+        })
+        .unwrap();
+        let reference_findings: Vec<_> = evaluation
+            .findings()
+            .iter()
+            .filter(|finding| {
+                finding.obligation.starts_with("rename:")
+                    || finding.obligation.starts_with("reassign:")
+            })
+            .collect();
+        assert_eq!(
+            reference_findings.len(),
+            if case == "incomplete_relation" { 0 } else { 2 },
+            "{case}"
+        );
+        for finding in reference_findings {
+            assert_eq!(finding.status, FindingStatus::Unresolved, "{case}");
+            assert!(
+                finding.evidence.iter().all(|key| {
+                    let value: Value = fixture.store.read_json(key).unwrap();
+                    value["kind"] != "reference_representation_counterexample"
+                }),
+                "{case}"
+            );
+        }
+        assert_eq!(evaluation.verdict(), Verdict::Partial);
+        assert_eq!(server.writes.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]
@@ -467,6 +661,301 @@ fn materialized_formula_is_disproved_even_when_snapshot_agrees() {
         finding(&evaluation, "edits:tasks:T1:double").status,
         FindingStatus::Changed
     );
+}
+
+#[test]
+fn unsupported_materialized_formula_keeps_an_explicit_unresolved_edit_sequence() {
+    let mut fixture = Fixture::new(json!(3), json!(6), false);
+    fixture.revise_capture(|observation, body| {
+        if matches!(&observation.kind, ObservationKind::Schema { data_source, .. } if data_source == "tasks") {
+            body["properties"]["Double"]["formula"]["expression"] = json!("prop(\"Estimate\") + 3");
+        }
+    });
+    let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+    let edits = contract
+        .obligations
+        .iter()
+        .find(|obligation| obligation.id == "edits:tasks:T1:double")
+        .expect("unsupported formula edit behavior must remain in the frozen contract");
+    assert!(edits.required);
+    assert_eq!(edits.evidence, EvidenceRequirement::NativeTrace);
+    let Scenario::EditTrace { steps } = &edits.scenario else {
+        panic!("a generic unsupported capability cannot replace an edit sequence");
+    };
+    assert!(steps.iter().any(|step| matches!(step, TraceStep::Edit { edit: Edit::SetField { record, property, value } } if record.id == "T1" && property == "estimate" && value == &json!(7))));
+    assert!(steps.iter().any(|step| matches!(step, TraceStep::Query { query: Query::Field { record, property } } if record.id == "T1" && property == "double")));
+    let server = HttpControl::new(Options {
+        formula: false,
+        ..Default::default()
+    });
+    let mut candidate = fixture.candidate(&server.base, &contract);
+    candidate.tables[1]
+        .properties
+        .iter_mut()
+        .find(|mapping| mapping.source_property == "double")
+        .unwrap()
+        .disposition = Disposition::Materialized {
+        reason: "Explicit unsupported-formula snapshot materialization".into(),
+    };
+    let connection = GristReadConnection::new(&server.base, None).unwrap();
+    let evaluation = evaluate(EvaluateRequest {
+        store: &fixture.store,
+        capture: &fixture.capture,
+        contract: &contract,
+        candidate: &candidate,
+        connection: &connection,
+        source_traces: &[],
+        destination_probe: None,
+    })
+    .unwrap();
+    assert_eq!(
+        finding(&evaluation, "snapshot:tasks:T1:double").status,
+        FindingStatus::Matched
+    );
+    assert_eq!(
+        finding(&evaluation, "edits:tasks:T1:double").status,
+        FindingStatus::Unresolved
+    );
+    assert_eq!(evaluation.verdict(), Verdict::Partial);
+    assert_eq!(server.writes.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn observed_relation_multiplicity_is_explicitly_inventoried_and_stays_unresolved() {
+    for case in ["complete", "truncated", "target_unreadable"] {
+        let mut fixture = Fixture::new(json!(3), json!(6), false);
+        assert!(
+            freeze(&fixture.store, &fixture.capture)
+                .unwrap()
+                .inventory
+                .iter()
+                .all(|item| item.feature != "multi_target_relation")
+        );
+        fixture.revise_capture(|observation, body| {
+            if matches!(&observation.kind, ObservationKind::Rows { data_source } if data_source == "tasks") {
+                body["results"][0]["properties"]["Customer"]["relation"] = json!([{"id":"C1"},{"id":"C2"}]);
+                body["results"][0]["properties"]["Customer"]["has_more"] = json!(case == "truncated");
+            }
+            if case == "target_unreadable" && matches!(&observation.kind, ObservationKind::Schema { data_source, .. } if data_source == "customers") {
+                observation.response.status = 403;
+            }
+        });
+        let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+        let inventory = contract
+            .inventory
+            .iter()
+            .find(|item| {
+                item.data_source == "tasks"
+                    && item.property.as_deref() == Some("customer")
+                    && item.feature == "multi_target_relation"
+            })
+            .expect("observed multiplicity needs its own feature inventory entry");
+        assert_eq!(inventory.observations, ["tasks-rows"], "{case}");
+        let server = HttpControl::new(Options::default());
+        let evaluation = evaluate_fixture(&fixture, &server);
+        assert_eq!(
+            finding(&evaluation, "snapshot:tasks:T1:customer").status,
+            FindingStatus::Unresolved,
+            "{case}"
+        );
+        assert_eq!(evaluation.verdict(), Verdict::Partial);
+    }
+}
+
+#[test]
+fn unfinished_property_pagination_retains_only_observed_distinct_relation_members() {
+    for case in [
+        "two_distinct",
+        "one_member",
+        "duplicate_member",
+        "wrong_property",
+        "wrong_type",
+        "unrelated_single_target_pages",
+    ] {
+        let mut fixture = Fixture::new(json!(3), json!(6), false);
+        let mut manifest: CaptureManifest = fixture.store.read_json(&fixture.capture).unwrap();
+        let members = match case {
+            "one_member" | "unrelated_single_target_pages" => vec!["C2"],
+            "duplicate_member" => vec!["C2", "C2"],
+            _ => vec!["C1", "C2"],
+        };
+        let mut property_receipt = receipt(
+            &fixture.store,
+            "tasks-customer-property-incomplete",
+            ObservationKind::Property {
+                data_source: "tasks".into(),
+                page: "T1".into(),
+                property: "customer".into(),
+            },
+            json!({
+                "object":"list",
+                "results":members.iter().map(|id| json!({
+                    "id":if case == "wrong_property" { "other" } else { "customer" },
+                    "type":if case == "wrong_type" { "number" } else { "relation" },
+                    "relation":{"id":id}
+                })).collect::<Vec<_>>(),
+                "has_more":true,
+                "next_cursor":"unfinished-test-page"
+            }),
+            Some(EnumerationReceipt {
+                series: "tasks-customer-property".into(),
+                ordinal: 0,
+                has_more: true,
+                next_receipt: None,
+            }),
+        );
+        property_receipt.request.path = "/v1/pages/T1/properties/customer".into();
+        manifest.observations.push(property_receipt);
+        if case == "unrelated_single_target_pages" {
+            manifest.observations.push(receipt(
+                &fixture.store,
+                "unrelated-property-observation",
+                ObservationKind::Property {
+                    data_source: "tasks".into(),
+                    page: "T1".into(),
+                    property: "customer".into(),
+                },
+                json!({"object":"list","results":[{"id":"customer","type":"relation","relation":{"id":"C1"}}],"has_more":true}),
+                Some(EnumerationReceipt {
+                    series: "a-different-observation-series".into(),
+                    ordinal: 0,
+                    has_more: true,
+                    next_receipt: None,
+                }),
+            ));
+        }
+        fixture.capture = fixture.store.put_json(&manifest).unwrap();
+        let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+        let inventory = contract.inventory.iter().find(|item| {
+            item.data_source == "tasks"
+                && item.property.as_deref() == Some("customer")
+                && item.feature == "multi_target_relation"
+        });
+        assert_eq!(inventory.is_some(), case == "two_distinct", "{case}");
+        if let Some(inventory) = inventory {
+            assert_eq!(
+                inventory.observations,
+                ["tasks-customer-property-incomplete"]
+            );
+        }
+        let server = HttpControl::new(Options::default());
+        let evaluation = evaluate_fixture(&fixture, &server);
+        assert_eq!(
+            finding(&evaluation, "snapshot:tasks:T1:customer").status,
+            FindingStatus::Unresolved,
+            "{case}"
+        );
+        assert_eq!(evaluation.verdict(), Verdict::Partial);
+        assert_eq!(server.writes.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn declared_transformation_discloses_unresolved_original_byte_equality() {
+    let mut fixture = Fixture::new(json!(3), json!(6), false);
+    fixture.revise_capture(|observation, _| {
+        if observation.id == "tasks-rows" {
+            observation
+                .transformations
+                .push("Redacted opaque continuation metadata and re-encoded JSON".into());
+        }
+    });
+    let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+    let obligation = contract
+        .obligations
+        .iter()
+        .find(|obligation| obligation.id == "source:native_channel_byte_equality")
+        .expect("transformed source bytes need an explicit disclosure finding");
+    assert!(
+        !obligation.required,
+        "byte equality must not block independently checkable typed values"
+    );
+    let server = HttpControl::new(Options::default());
+    let evaluation = evaluate_fixture(&fixture, &server);
+    let disclosure = finding(&evaluation, "source:native_channel_byte_equality");
+    assert_eq!(disclosure.status, FindingStatus::Unresolved);
+    assert!(disclosure.evidence.contains(&fixture.capture));
+    assert_eq!(
+        finding(&evaluation, "snapshot:tasks:T1:double").status,
+        FindingStatus::Matched
+    );
+    assert_eq!(evaluation.verdict(), Verdict::Partial);
+}
+
+#[test]
+fn transformed_capture_rejects_a_legacy_contract_without_its_disclosure() {
+    let mut fixture = Fixture::new(json!(3), json!(6), false);
+    let mut legacy_contract = freeze(&fixture.store, &fixture.capture).unwrap();
+    fixture.revise_capture(|observation, _| {
+        observation
+            .transformations
+            .push("Response JSON re-encoded".into());
+    });
+    legacy_contract.capture = fixture.capture.clone();
+    let candidate = fixture.candidate("http://127.0.0.1:9", &legacy_contract);
+    let connection = GristReadConnection::new("http://127.0.0.1:9", None).unwrap();
+    let error = evaluate(EvaluateRequest {
+        store: &fixture.store,
+        capture: &fixture.capture,
+        contract: &legacy_contract,
+        candidate: &candidate,
+        connection: &connection,
+        source_traces: &[],
+        destination_probe: None,
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("complete independently frozen obligation inventory")
+    );
+}
+
+#[test]
+fn unsupported_formula_without_scalar_inputs_does_not_invent_an_edit_sequence() {
+    let mut fixture = Fixture::new(json!(3), json!(6), false);
+    fixture.revise_capture(|observation, body| {
+        if matches!(&observation.kind, ObservationKind::Schema { data_source, .. } if data_source == "tasks") {
+            body["properties"] = json!({"Double":{"id":"double","name":"Double","type":"formula","formula":{"expression":"6"}}});
+        }
+    });
+    let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+    let edits = contract
+        .obligations
+        .iter()
+        .find(|obligation| obligation.id == "edits:tasks:T1:double")
+        .unwrap();
+    assert!(edits.required);
+    assert_eq!(edits.evidence, EvidenceRequirement::NativeTrace);
+    assert!(
+        matches!(&edits.scenario, Scenario::Capability { feature, .. } if feature == "unsupported_formula_edit_sequence")
+    );
+    let server = HttpControl::new(Options::default());
+    let mut candidate = fixture.candidate(&server.base, &contract);
+    candidate.tables[1]
+        .properties
+        .retain(|mapping| mapping.source_property == "double");
+    let connection = GristReadConnection::new(&server.base, None).unwrap();
+    let evaluation = evaluate(EvaluateRequest {
+        store: &fixture.store,
+        capture: &fixture.capture,
+        contract: &contract,
+        candidate: &candidate,
+        connection: &connection,
+        source_traces: &[],
+        destination_probe: None,
+    })
+    .unwrap();
+    assert_eq!(
+        finding(&evaluation, "snapshot:tasks:T1:double").status,
+        FindingStatus::Matched
+    );
+    assert_eq!(
+        finding(&evaluation, "edits:tasks:T1:double").status,
+        FindingStatus::Unresolved
+    );
+    assert_eq!(evaluation.verdict(), Verdict::Partial);
+    assert_eq!(server.writes.load(Ordering::Relaxed), 0);
 }
 
 #[test]

@@ -107,6 +107,28 @@ fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContr
         ),
     ];
     let mut inventory = Vec::new();
+    let transformed: Vec<_> = source
+        .manifest
+        .observations
+        .iter()
+        .filter(|receipt| !receipt.transformations.is_empty())
+        .map(|receipt| receipt.id.clone())
+        .collect();
+    if !transformed.is_empty() {
+        obligations.push(capability(
+            "source:native_channel_byte_equality",
+            "native_channel_byte_equality",
+            None,
+            None,
+            false,
+        ));
+        inventory.push(FeatureInventoryItem {
+            data_source: String::new(),
+            property: None,
+            feature: "transformed_observations".into(),
+            observations: transformed,
+        });
+    }
     for (table_id, table) in &source.tables {
         obligations.push(capability(
             &format!("identity:{table_id}"),
@@ -122,6 +144,14 @@ fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContr
                 feature: property.kind.clone(),
                 observations: table.schema_receipts.clone(),
             });
+            if let Some(observations) = table.multi_target_relations.get(&property.id) {
+                inventory.push(FeatureInventoryItem {
+                    data_source: table_id.clone(),
+                    property: Some(property.id.clone()),
+                    feature: "multi_target_relation".into(),
+                    observations: observations.iter().cloned().collect(),
+                });
+            }
             if !source::supported_kind(&property.kind) {
                 obligations.push(capability(
                     &format!("feature:{table_id}:{}", property.id),
@@ -208,6 +238,64 @@ fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContr
                             Some(&property.id),
                             true,
                         ));
+                        let mut steps = Vec::new();
+                        for input in table.properties.values() {
+                            let Some(source::SourceValue::Scalar(current)) = record
+                                .fields
+                                .get(&input.id)
+                                .and_then(|field| field.value.as_ref())
+                            else {
+                                continue;
+                            };
+                            let value = match input.kind.as_str() {
+                                "number" => {
+                                    json!(if source::same_scalar(current, &json!(7)) {
+                                        -7
+                                    } else {
+                                        7
+                                    })
+                                }
+                                "checkbox" => match current.as_bool() {
+                                    Some(value) => json!(!value),
+                                    None => continue,
+                                },
+                                "title" | "rich_text" => {
+                                    json!(if current.as_str()
+                                        == Some("Uncede unsupported formula edit probe")
+                                    {
+                                        "Uncede alternate unsupported formula edit probe"
+                                    } else {
+                                        "Uncede unsupported formula edit probe"
+                                    })
+                                }
+                                _ => continue,
+                            };
+                            steps.push(TraceStep::Edit {
+                                edit: Edit::SetField {
+                                    record: record_ref.clone(),
+                                    property: input.id.clone(),
+                                    value,
+                                },
+                            });
+                            steps.push(TraceStep::Query {
+                                query: query.clone(),
+                            });
+                        }
+                        let scenario = if steps.is_empty() {
+                            Scenario::Capability {
+                                feature: "unsupported_formula_edit_sequence".into(),
+                                data_source: Some(table_id.clone()),
+                                property: Some(property.id.clone()),
+                            }
+                        } else {
+                            Scenario::EditTrace { steps }
+                        };
+                        obligations.push(Obligation {
+                            id: format!("edits:{table_id}:{record_id}:{}", property.id),
+                            required: true,
+                            evidence: EvidenceRequirement::NativeTrace,
+                            scenario,
+                        });
                     }
                 }
                 if let Some(source::SourceValue::References(targets)) = record
@@ -365,7 +453,12 @@ pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
                     &observation,
                     &correspondence,
                 );
-                (status, detail, vec![])
+                let evidence = if feature == "native_channel_byte_equality" {
+                    vec![request.capture.clone()]
+                } else {
+                    vec![]
+                };
+                (status, detail, evidence)
             }
             Scenario::EditTrace { steps } => check_trace(
                 obligation,
@@ -890,9 +983,149 @@ fn check_capability(
         "source_sharing_equivalence" => {
             unresolved("reconstruction of source sharing and inherited permissions is outside v0")
         }
+        "native_channel_byte_equality" => unresolved(format!(
+            "{} retained source observations declare transformations. Their hashes identify retained transformed bytes only; original native-channel byte equality is not established. Typed value and behavior findings remain separately scoped to retained evidence",
+            source
+                .manifest
+                .observations
+                .iter()
+                .filter(|receipt| !receipt.transformations.is_empty())
+                .count()
+        )),
+        "unsupported_formula_edit_sequence" => unresolved(
+            "formula edit behavior is outside the independently supported fragment, and no observed editable scalar inputs were available to freeze an edit/query sequence",
+        ),
         "observation_gap" => unresolved(source.gaps.join("; ")),
         _ => unresolved(format!("unsupported or unobserved capability: {feature}")),
     }
+}
+
+fn reference_representation_counterexample(
+    query: &Query,
+    obligation: &Obligation,
+    source: &source::SourceData,
+    destination: &grist::ObservedDestination,
+    map: &Correspondence<'_>,
+    request: &EvaluateRequest<'_>,
+) -> Option<serde_json::Value> {
+    let Query::Reference { record, property } = query else {
+        return None;
+    };
+    if !destination.consistent()
+        || destination.receipts.is_empty()
+        || !map.errors.is_empty()
+        || !map.gaps.is_empty()
+        || !source.gaps.is_empty()
+    {
+        return None;
+    }
+    let (table, row, mapping) = map.cell(record, property).ok()?;
+    if !matches!(mapping.disposition, Disposition::Native) {
+        return None;
+    }
+    let actual_table = destination.tables.get(&table.destination_table)?;
+    let column = actual_table.columns.get(&mapping.destination_column)?;
+    let actual = actual_table
+        .rows
+        .get(&row)?
+        .get(&mapping.destination_column)?;
+    if column.kind != "Text"
+        || column.is_formula
+        || !column.formula.trim().is_empty()
+        || !actual.is_string()
+    {
+        return None;
+    }
+    let source_table = source.tables.get(&record.data_source)?;
+    if !source_table.enumeration_complete || !source_table.gaps.is_empty() {
+        return None;
+    }
+    let schema = source_table.properties.get(property)?;
+    let source::SourceValue::References(targets) = source_table
+        .records
+        .get(&record.id)?
+        .fields
+        .get(property)?
+        .value
+        .as_ref()?
+    else {
+        return None;
+    };
+    let [target] = targets.as_slice() else {
+        return None;
+    };
+    if schema.kind != "relation"
+        || schema.target.as_deref() != Some(target.data_source.as_str())
+        || check_capability(
+            "identity_coverage",
+            Some(&target.data_source),
+            None,
+            source,
+            destination,
+            map,
+        )
+        .0 != FindingStatus::Matched
+    {
+        return None;
+    }
+    let target_table = source.tables.get(&target.data_source)?;
+    if !target_table.records.contains_key(&target.id) {
+        return None;
+    }
+    let mut record_anchors = 0;
+    for record_id in source_table.records.keys() {
+        for property_id in source_table.properties.keys().filter(|id| *id != property) {
+            if compare_snapshot(
+                &Query::Field {
+                    record: RecordRef {
+                        data_source: record.data_source.clone(),
+                        id: record_id.clone(),
+                    },
+                    property: property_id.clone(),
+                },
+                source,
+                destination,
+                map,
+            )
+            .0 != FindingStatus::Matched
+            {
+                return None;
+            }
+            if record_id == &record.id {
+                record_anchors += 1;
+            }
+        }
+    }
+    if record_anchors == 0 {
+        return None;
+    }
+    let target_mapping = map.tables.get(&target.data_source)?;
+    Some(json!({
+        "format_version": FORMAT_VERSION,
+        "kind": "reference_representation_counterexample",
+        "comparison": "retained_source_reference_vs_observed_destination_representation",
+        "execution": "no_edit_sequence_executed",
+        "capture": request.capture,
+        "source_origin": source.manifest.origin,
+        "obligation": obligation.id,
+        "declared_scenario": obligation.scenario,
+        "source_reference": { "record": record, "property": property, "target": target },
+        "candidate": request.candidate.destination,
+        "destination_cell": {
+            "table": table.destination_table,
+            "row": row,
+            "column": mapping.destination_column,
+            "column_type": column.kind,
+            "is_formula": column.is_formula,
+            "formula": column.formula,
+            "value": actual,
+            "required_column_type": format!("Ref:{}", target_mapping.destination_table)
+        },
+        "correspondence_basis": "complete structural bijections, matching other captured fields, and fully validated target-table identities",
+        "state_before": destination.state_before,
+        "state_after": destination.state_after,
+        "receipts": destination.receipts
+    }))
 }
 
 fn check_trace(
@@ -917,6 +1150,26 @@ fn check_trace(
                 }
                 Query::RecordExists { .. } => continue,
             };
+            if let Some(counterexample) = reference_representation_counterexample(
+                query,
+                obligation,
+                source,
+                destination,
+                map,
+                request,
+            ) {
+                return match request.store.put_json(&counterexample) {
+                    Ok(receipt) => {
+                        evidence.push(receipt);
+                        changed(
+                            "structural reference representation counterexample: a completely observed source reference maps to a stored Text value, not a native reference; no edit sequence executed",
+                        )
+                    }
+                    Err(error) => unresolved(format!(
+                        "structural reference evidence could not be retained: {error}"
+                    )),
+                };
+            }
             if !formula_targets.insert((&record.data_source, &record.id, property)) {
                 continue;
             }
@@ -926,6 +1179,25 @@ fn check_trace(
                 .and_then(|t| t.properties.get(property))
                 .is_some_and(|p| p.kind == "formula")
             {
+                let operand = source.tables.get(&record.data_source).and_then(|t| {
+                    t.properties
+                        .get(property)
+                        .and_then(|p| p.expression.as_deref())
+                        .and_then(source::doubled_property)
+                        .and_then(|name| t.properties.values().find(|p| p.name == name))
+                });
+                if operand.is_none()
+                    && map
+                        .properties
+                        .get(&record.data_source)
+                        .and_then(|properties| properties.get(property))
+                        .is_some_and(|mapping| {
+                            matches!(mapping.disposition, Disposition::Materialized { .. })
+                        })
+                {
+                    formula_gap.get_or_insert("formula fragment not independently supported");
+                    continue;
+                }
                 let capability = check_capability(
                     "native_numeric_formula",
                     Some(&record.data_source),
@@ -937,13 +1209,7 @@ fn check_trace(
                 if capability.0 == FindingStatus::Changed {
                     return capability;
                 }
-                let Some(operand) = source.tables.get(&record.data_source).and_then(|t| {
-                    t.properties
-                        .get(property)
-                        .and_then(|p| p.expression.as_deref())
-                        .and_then(source::doubled_property)
-                        .and_then(|name| t.properties.values().find(|p| p.name == name))
-                }) else {
+                let Some(operand) = operand else {
                     formula_gap.get_or_insert("formula fragment not independently supported");
                     continue;
                 };

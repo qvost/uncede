@@ -39,6 +39,7 @@ pub(crate) struct SourceTable {
     pub properties: BTreeMap<String, SourceProperty>,
     pub records: BTreeMap<String, SourceRecord>,
     pub schema_receipts: Vec<String>,
+    pub multi_target_relations: BTreeMap<String, BTreeSet<String>>,
     pub enumeration_complete: bool,
     pub gaps: Vec<String>,
 }
@@ -175,12 +176,17 @@ impl SourceData {
                         let value = values.values().find(|v| {
                             v.get("id").and_then(Value::as_str) == Some(property.id.as_str())
                         });
-                        record.fields.insert(
-                            property.id.clone(),
-                            value.map(|v| parse_field(v, property)).unwrap_or_else(|| {
-                                gap("property was not observed; absence and null are distinct")
-                            }),
-                        );
+                        let field = value.map(|v| parse_field(v, property)).unwrap_or_else(|| {
+                            gap("property was not observed; absence and null are distinct")
+                        });
+                        if has_multiple_targets(&field) {
+                            table
+                                .multi_target_relations
+                                .entry(property.id.clone())
+                                .or_default()
+                                .insert(receipt.id.clone());
+                        }
+                        record.fields.insert(property.id.clone(), field);
                     }
                     if let Some(previous) = table.records.insert(id.clone(), record.clone()) {
                         let previous_raw: Vec<_> = previous
@@ -277,6 +283,27 @@ impl SourceData {
                 gap("conflicting repeated scalar property observations")
             };
             if let Some(record) = table.records.get_mut(&page) {
+                let observed_pages: Vec<_> = receipts
+                    .iter()
+                    .filter(|receipt| {
+                        property_page_has_multiple_relation_targets(&bodies[&receipt.id], schema)
+                    })
+                    .map(|receipt| receipt.id.clone())
+                    .collect();
+                if !observed_pages.is_empty() {
+                    table
+                        .multi_target_relations
+                        .entry(property.clone())
+                        .or_default()
+                        .extend(observed_pages);
+                }
+                if has_multiple_targets(&field) {
+                    table
+                        .multi_target_relations
+                        .entry(property.clone())
+                        .or_default()
+                        .extend(receipts.iter().map(|receipt| receipt.id.clone()));
+                }
                 let conflicting_relation = record
                     .fields
                     .get(&property)
@@ -346,6 +373,39 @@ impl SourceData {
         );
         gaps
     }
+}
+
+fn has_multiple_targets(field: &FieldObservation) -> bool {
+    match &field.value {
+        Some(SourceValue::References(targets)) => targets.len() > 1,
+        _ => field
+            .partial_reference_members
+            .as_ref()
+            .is_some_and(|targets| targets.len() > 1),
+    }
+}
+
+fn property_page_has_multiple_relation_targets(body: &Value, schema: &SourceProperty) -> bool {
+    if schema.kind != "relation"
+        || schema.target.as_deref().is_none_or(str::is_empty)
+        || body.get("object").and_then(Value::as_str) != Some("list")
+    {
+        return false;
+    }
+    let Some(items) = body.get("results").and_then(Value::as_array) else {
+        return false;
+    };
+    items
+        .iter()
+        .filter(|item| {
+            item.get("id").and_then(Value::as_str) == Some(schema.id.as_str())
+                && item.get("type").and_then(Value::as_str) == Some("relation")
+        })
+        .filter_map(|item| item.pointer("/relation/id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .collect::<BTreeSet<_>>()
+        .len()
+        > 1
 }
 
 fn complete_enumeration(

@@ -441,6 +441,8 @@ fn complete_relation_observations_and_partial_membership_must_agree() {
         (vec!["C1"], false, vec!["C1", "C2"], false),
         (vec![], false, vec!["C2"], false),
         (vec!["C1"], true, vec!["C1", "C2"], true),
+        (vec!["C1", "C2"], true, vec!["C1", "C2"], false),
+        (vec!["C1", "C2"], false, vec!["C2"], true),
     ] {
         let fixture = Fixture::new();
         let mut manifest = fixture.source.manifest.clone();
@@ -529,6 +531,17 @@ fn complete_relation_observations_and_partial_membership_must_agree() {
         );
         let capture = fixture.store.put_json(&manifest).unwrap();
         let source = SourceData::read(&fixture.store, &capture).unwrap();
+        let contract = crate::freeze(&fixture.store, &capture).unwrap();
+        let observed_multiplicity = inline_targets.len() > 1 || property_targets.len() > 1;
+        assert_eq!(
+            contract.inventory.iter().any(|item| {
+                item.data_source == "tasks"
+                    && item.property.as_deref() == Some("customer")
+                    && item.feature == "multi_target_relation"
+            }),
+            observed_multiplicity,
+            "multiplicity must survive property pagination and conflicting observations"
+        );
         let field = &source.tables["tasks"].records["T1"].fields["customer"];
         if conflicted {
             assert!(field.value.is_none());
