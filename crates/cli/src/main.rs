@@ -1,6 +1,8 @@
+mod output;
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use serde_json::{Value, json};
+use output::{Output, emit};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,6 +28,9 @@ use uncede_migrate::{
     about = "Capture Notion evidence, reconstruct Grist, and independently check preservation"
 )]
 struct Cli {
+    /// Indent JSON output for readability. Compact JSON is the default.
+    #[arg(long, global = true)]
+    pretty: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -175,11 +180,6 @@ fn credential(name: &str) -> Result<String> {
     }
 }
 
-fn emit(value: Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
-}
-
 fn reference(value: &str, kind: &str) -> Result<Digest> {
     if Path::new(value).is_file() {
         Ok(read_reference(Path::new(value), kind)?)
@@ -193,6 +193,7 @@ fn check_run(
     token_env: &str,
     traces: &[String],
     probe_copy: Option<&str>,
+    pretty: bool,
 ) -> Result<u8> {
     let store = ObjectStore::new(run);
     let candidate_ref = read_reference(&run.join("candidate.ref"), "candidate")?;
@@ -230,7 +231,13 @@ fn check_run(
         destination_probe: probe.as_ref(),
     })?;
     let evaluation_ref = evaluation.persist(&store)?;
-    emit(json!({"evaluation": evaluation_ref, "result": evaluation}))?;
+    emit(
+        &Output::Evaluation {
+            evaluation: &evaluation_ref,
+            result: &evaluation,
+        },
+        pretty,
+    )?;
     Ok(match evaluation.verdict() {
         Verdict::Checked => 0,
         Verdict::Partial => 2,
@@ -260,7 +267,7 @@ fn private_empty_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn portable_backup(run: &Path, output: &Path, token_env: &str) -> Result<u8> {
+fn portable_backup(run: &Path, output: &Path, token_env: &str, pretty: bool) -> Result<u8> {
     private_empty_directory(output)?;
     let source = ObjectStore::new(run);
     let candidate_ref = read_reference(&run.join("candidate.ref"), "candidate")?;
@@ -291,14 +298,21 @@ fn portable_backup(run: &Path, output: &Path, token_env: &str) -> Result<u8> {
         result.backup_ref.clone(),
     )?;
     emit(
-        json!({"backup": result.backup_ref, "directory": output, "document": output.join("document.grist"),
-        "objects": evidence.objects, "object_bytes": evidence.bytes,
-        "scope": "Native destination document and manifest-bound capture, contract, plan, candidate, and backup state. Run journals, unreferenced objects, and separate checker reports are excluded. Source sharing is not reconstructed. No checker verdict is implied by backup success."}),
+        &Output::Backup {
+            backup: &result.backup_ref,
+            directory: output,
+            document: &output.join("document.grist"),
+            objects: evidence.objects,
+            object_bytes: evidence.bytes,
+            scope: "Native destination document and manifest-bound capture, contract, plan, candidate, and backup state. Run journals, unreferenced objects, and separate checker reports are excluded. Source sharing is not reconstructed. No checker verdict is implied by backup success.",
+        },
+        pretty,
     )?;
     Ok(0)
 }
 
 fn run(cli: Cli) -> Result<u8> {
+    let pretty = cli.pretty;
     match cli.command {
         Command::Capture { command } => {
             let capture = match command {
@@ -330,7 +344,15 @@ fn run(cli: Cli) -> Result<u8> {
                 }
             };
             emit(
-                json!({"capture":capture.root, "origin":capture.manifest.origin, "store":capture.store.root(), "observations":capture.manifest.observations.len(), "limits":capture.manifest.limits, "assumptions":capture.manifest.assumptions}),
+                &Output::Capture {
+                    capture: &capture.root,
+                    origin: &capture.manifest.origin,
+                    store: capture.store.root(),
+                    observations: capture.manifest.observations.len(),
+                    limits: &capture.manifest.limits,
+                    assumptions: &capture.manifest.assumptions,
+                },
+                pretty,
             )?;
             Ok(0)
         }
@@ -351,7 +373,14 @@ fn run(cli: Cli) -> Result<u8> {
                     },
                     &connection,
                 )?;
-                emit(json!({"fixture":fixture,"directory":out,"preservation":"not evaluated"}))?;
+                emit(
+                    &Output::NotionSetup {
+                        fixture: &fixture,
+                        directory: &out,
+                        preservation: "not evaluated",
+                    },
+                    pretty,
+                )?;
                 Ok(0)
             }
             NotionCommand::Probe {
@@ -394,7 +423,11 @@ fn run(cli: Cli) -> Result<u8> {
                     2
                 };
                 emit(
-                    json!({"source_traces":result,"preservation":"not evaluated; supply retained traces to independent checking"}),
+                    &Output::NotionProbe {
+                        source_traces: &result,
+                        preservation: "not evaluated; supply retained traces to independent checking",
+                    },
+                    pretty,
                 )?;
                 Ok(code)
             }
@@ -402,7 +435,13 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Inspect { capture } => {
             let sealed = open_capture(capture)?;
             emit(
-                json!({"capture":sealed.root, "manifest":sealed.manifest, "integrity":"verified", "behavior":"not evaluated"}),
+                &Output::Inspect {
+                    capture: &sealed.root,
+                    manifest: &sealed.manifest,
+                    integrity: "verified",
+                    behavior: "not evaluated",
+                },
+                pretty,
             )?;
             Ok(0)
         }
@@ -424,7 +463,13 @@ fn run(cli: Cli) -> Result<u8> {
                 },
                 &contract,
             )?;
-            emit(json!({"run":out, "assessment":assessment}))?;
+            emit(
+                &Output::Assess {
+                    run: &out,
+                    assessment: &assessment,
+                },
+                pretty,
+            )?;
             Ok(if assessment.ready { 0 } else { 3 })
         }
         Command::Migrate { run, destination } => {
@@ -436,19 +481,25 @@ fn run(cli: Cli) -> Result<u8> {
                 connection: &connection,
                 workspace_id: destination.workspace,
             })?;
-            check_run(&run, &destination.token_env, &[], None)
+            check_run(&run, &destination.token_env, &[], None, pretty)
         }
         Command::Check {
             run,
             token_env,
             source_trace,
             probe_copy,
-        } => check_run(&run, &token_env, &source_trace, probe_copy.as_deref()),
+        } => check_run(
+            &run,
+            &token_env,
+            &source_trace,
+            probe_copy.as_deref(),
+            pretty,
+        ),
         Command::Backup {
             run,
             out,
             token_env,
-        } => portable_backup(&run, &out, &token_env),
+        } => portable_backup(&run, &out, &token_env, pretty),
         Command::Restore {
             backup,
             out,
@@ -473,8 +524,14 @@ fn run(cli: Cli) -> Result<u8> {
             // A later owner edit may legitimately differ from the historical
             // source. Restoration alone must not mint a preservation verdict.
             emit(
-                json!({"candidate":result.candidate_ref, "destination":result.candidate.destination, "run":out,
-                "restoration":"native import completed", "preservation":"not evaluated"}),
+                &Output::Restore {
+                    candidate: &result.candidate_ref,
+                    destination: &result.candidate.destination,
+                    run: &out,
+                    restoration: "native import completed",
+                    preservation: "not evaluated",
+                },
+                pretty,
             )?;
             Ok(0)
         }
@@ -488,5 +545,33 @@ fn main() -> ExitCode {
             eprintln!("uncede: {error:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_is_default_and_pretty_is_global() {
+        let base = ["uncede", "inspect", "--capture", "capture"];
+        assert!(!Cli::try_parse_from(base).unwrap().pretty);
+        assert!(
+            Cli::try_parse_from(["uncede", "--pretty", "inspect", "--capture", "capture"])
+                .unwrap()
+                .pretty
+        );
+        assert!(
+            Cli::try_parse_from(["uncede", "inspect", "--capture", "capture", "--pretty"])
+                .unwrap()
+                .pretty
+        );
+        assert!(
+            Cli::try_parse_from([
+                "uncede", "capture", "import", "fixture", "--out", "capture", "--pretty",
+            ])
+            .unwrap()
+            .pretty
+        );
     }
 }

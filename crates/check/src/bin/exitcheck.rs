@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use serde::Serialize;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use uncede_artifact::*;
 use uncede_check::{
-    DisposableDestinationSession, EvaluateRequest, GristReadConnection, Verdict, evaluate,
+    DisposableDestinationSession, EvaluateRequest, EvaluatedCandidate, GristReadConnection,
+    Verdict, evaluate,
 };
 
 #[derive(Parser)]
@@ -13,6 +16,9 @@ use uncede_check::{
     about = "Independently inspect a migrated Grist document against original evidence"
 )]
 struct Args {
+    /// Indent JSON output for readability. Compact JSON is the default.
+    #[arg(long, global = true)]
+    pretty: bool,
     #[arg(long)]
     store: PathBuf,
     #[arg(long)]
@@ -28,6 +34,24 @@ struct Args {
     /// Explicitly grant writes to this existing, owner-restricted disposable copy.
     #[arg(long)]
     probe_copy: Option<String>,
+}
+
+#[derive(Serialize)]
+struct EvaluationOutput<'a> {
+    evaluation: &'a Digest,
+    result: &'a EvaluatedCandidate,
+}
+
+fn write_json<W: Write, T: Serialize + ?Sized>(writer: W, value: &T, pretty: bool) -> Result<()> {
+    let mut writer = BufWriter::with_capacity(64 * 1024, writer);
+    if pretty {
+        serde_json::to_writer_pretty(&mut writer, value)
+    } else {
+        serde_json::to_writer(&mut writer, value)
+    }
+    .context("serialize JSON output")?;
+    writer.write_all(b"\n").context("write JSON output")?;
+    writer.flush().context("flush JSON output")
 }
 
 fn reference(value: &str, kind: &str) -> Result<Digest> {
@@ -87,12 +111,14 @@ fn run(args: Args) -> Result<Verdict> {
     })
     .context("independent evaluation failed")?;
     let evaluation_ref = evaluation.persist(&store)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(
-            &serde_json::json!({"evaluation":evaluation_ref,"result":evaluation})
-        )?
-    );
+    write_json(
+        io::stdout().lock(),
+        &EvaluationOutput {
+            evaluation: &evaluation_ref,
+            result: &evaluation,
+        },
+        args.pretty,
+    )?;
     Ok(evaluation.verdict())
 }
 
@@ -103,6 +129,85 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("exitcheck: {error:#}");
             ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn compact_and_pretty_preserve_all_report_fields() {
+        let report = json!({
+            "evaluation": "sha256:retained-report",
+            "result": {
+                "verdict": "partial",
+                "findings": [{"obligation":"edit:formula", "status":"unresolved", "detail":"Missing source trace", "evidence":["sha256:observation"]}],
+                "limitations": ["Source sharing is not reconstructed"],
+                "destination": {"base_url":"http://localhost", "document_id":"test"},
+                "state_before": null,
+                "number": 9_007_199_254_740_993_u64
+            }
+        });
+        for pretty in [false, true] {
+            let mut bytes = Vec::new();
+            write_json(&mut bytes, &report, pretty).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), report);
+            assert!(bytes.ends_with(b"\n"));
+            assert_eq!(
+                bytes.iter().filter(|byte| **byte == b'\n').count() > 1,
+                pretty
+            );
+        }
+    }
+
+    struct BrokenWriter {
+        fail_flush: bool,
+    }
+
+    impl Write for BrokenWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_flush {
+                Ok(bytes.len())
+            } else {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "write rejected"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush rejected"))
+        }
+    }
+
+    struct InvalidValue;
+
+    impl Serialize for InvalidValue {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("serialization rejected"))
+        }
+    }
+
+    #[test]
+    fn output_and_serialization_failures_are_errors() {
+        for pretty in [false, true] {
+            for fail_flush in [false, true] {
+                for value in [
+                    json!({"ok": true}),
+                    json!({"large": "x".repeat(128 * 1024)}),
+                ] {
+                    let error =
+                        write_json(BrokenWriter { fail_flush }, &value, pretty).unwrap_err();
+                    assert!(format!("{error:#}").contains(if fail_flush {
+                        "flush rejected"
+                    } else {
+                        "write rejected"
+                    }));
+                }
+            }
+            let error = write_json(Vec::new(), &InvalidValue, pretty).unwrap_err();
+            assert!(format!("{error:#}").contains("serialization rejected"));
         }
     }
 }
