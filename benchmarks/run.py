@@ -19,6 +19,7 @@ from gap_controls import CONTROLS, gap_observations, prepare_gap_control, raw_co
 from fault_controls import FaultProxy, creation_claim_binding, journal_metadata, journal_snapshot
 from offline_control import execute as execute_offline_restore
 from extended_controls import execute as execute_extended_controls
+from operational_controls import execute as execute_operational_controls
 from support import (ROOT, Evidence, Grist, SOURCE_CUSTOMERS, SOURCE_NORTH,
                      SOURCE_SOUTH, SOURCE_TASK, SOURCE_TASKS, encoded, file_sha,
                      host_metadata, independent_state, make_baseline,
@@ -190,15 +191,23 @@ class SystemRun:
                                 "report_metrics": "unavailable"})
             self.created.append(document)
             self.initial_report_evidence = []
+        self.execute_local_disclosure(inspected, inspect_receipt)
         return document
 
     def execute_local_disclosure(self, inspected, inspect_receipt):
         manifest = inspected["manifest"]
         changed = any("redact" in str(item).lower() for item in manifest["observations"]
                       for item in item.get("transformations", []))
+        transformation_receipt = self.evidence.put("source-transformations", {
+            "capture": inspected.get("capture"),
+            "observations": [{"id": item["id"], "transformations": item["transformations"]}
+                             for item in manifest["observations"] if item.get("transformations")],
+            "basis": "Actual retained capture receipt transformations. Digests bind retained bytes and do not establish equality with original native channel bytes."},
+            "redaction_manifest")
         self.set_case("D01", {"disclosure": {"transformed_observations": changed},
-                              "report_limit": "No native-channel-byte-equality finding exists in this CLI report"},
-                      [inspect_receipt])
+                              "findings": self.findings(self.report, {
+                                  "native_channel_byte_equality": "source:native_channel_byte_equality"})},
+                      [inspect_receipt, transformation_receipt] + getattr(self, "initial_report_evidence", []))
 
     def source_gap_controls(self, fixture, document):
         """Submit incomplete evidence to Checking without asking Migration to stage it."""
@@ -870,7 +879,7 @@ class SystemRun:
                         "timing_interpretation": "diagnostic samples; no speed comparison, release claim or ranking",
                         "commands": self.command_count, "http_requests_by_observer": self.client.requests if self.client else 0,
                         "http_errors_by_observer": self.client.errors if self.client else 0,
-                        "cli_http_request_count": "Only R01/R02/R03 traffic is independently instrumented by a scoped fault proxy; other CLI traffic is not independently counted",
+                        "cli_http_request_count": "R01/R02/R03 and the operational V01/R05/R07/P05 paths use scoped recorders. Other CLI traffic is not independently counted.",
                         "created_documents": self.created, "workspace": self.workspace,
                         "cleanup": "Retained disposable synthetic fixture documents for inspection; no pre-existing document changed"}
         measurements_file = self.evidence.write("measurements.json", encoded(self.evidence.safe(measurements)) + b"\n", "raw_measurements")
@@ -918,7 +927,7 @@ def main():
     fixture = prepare_fixture(out / "input-fixture", seed)
     top_evidence = Evidence(out, token)
     implementation = []
-    for name in ("run.py", "support.py", "gap_controls.py", "extended_controls.py", "offline_control.py", "fault_controls.py", "verify.py", "score.py", "suite.json", "seed-workspace.json", "provenance.json"):
+    for name in ("run.py", "support.py", "gap_controls.py", "extended_controls.py", "operational_controls.py", "offline_control.py", "fault_controls.py", "verify.py", "score.py", "suite.json", "seed-workspace.json", "provenance.json"):
         implementation.append(top_evidence.write(Path("tool/implementation") / name,
                                                  (HERE / name).read_bytes(), "benchmark_implementation"))
     metadata = top_evidence.put("environment", {
@@ -945,6 +954,7 @@ def main():
                 run.extra_identity_mutants(document, initial, bindings)
                 run.adversarial_artifacts(document)
                 run.recovery_controls()
+                execute_operational_controls(run, fixture)
                 run.offline_restore(document)
         except Exception as error:
             run.phase_error = run.evidence.safe(str(error))
