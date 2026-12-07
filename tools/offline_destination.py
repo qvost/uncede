@@ -477,7 +477,7 @@ def namespace_worker(config):
                         {"task_receipt": task_reload_receipt, "customer_receipt": customer_reload_receipt})
         evidence.write("reload.json", {"document": document, "request_receipt": reload_receipt,
             "fresh_native_read_receipts": [task_reload_receipt, customer_reload_receipt],
-            "boundary": "The native force-reload route closes this run's imported document. Fresh native record reads reopen it on demand before edits. The Grist server process is not restarted."})
+            "boundary": "The native force-reload route closes this run's imported document. Fresh native record reads reopen it on demand before edits. The worker does not observe the Grist server process lifecycle."})
         edit(tasks["destination_table"], row, {task_columns[identities["task_estimate_property"]]: 7})
         task_values, receipt = records(tasks["destination_table"])
         actual = task_values[row][task_columns[identities["task_formula_property"]]]
@@ -496,7 +496,7 @@ def namespace_worker(config):
                         customer_receipt)
         evidence.write("result.json", {"status": "passed", "document": document, "workspace": 4,
             "assertions": len(evidence.assertions), "source_origin": source_origin, "source_equivalence": "unverified",
-            "layout_sha256": layout_digest, "document_reload": "native force-reload followed by fresh native reads; server process not restarted",
+            "layout_sha256": layout_digest, "document_reload": "native force-reload followed by fresh native reads; process lifecycle requires separate host evidence",
             "boundary": "CLI, Python worker, and loopback bridge only. Native Grist remains outside the network namespace."})
     return 0
 
