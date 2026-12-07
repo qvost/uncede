@@ -1,6 +1,8 @@
-# Verification status
+# Historical release09 verification status
 
-This record separates implementation from observed native results. The bounded native Customers/Tasks implementation has completed its current acceptance checks. Broader compatibility, the research architecture and benchmark leadership remain unverified.
+This document retains the historical `release09` verification record untouched. For the latest accepted `release10` evidence, reproducible commands, and machine record, see [release10 verification](verification-release10.md) and [verification-release10.json](verification-release10.json).
+
+This record separates implementation from observed native results. At `release09`, the bounded native Customers/Tasks implementation had completed its `release09` acceptance checks. Broader compatibility, the research architecture and benchmark leadership remain unverified.
 
 ## Native destination evidence
 
@@ -34,11 +36,11 @@ On December 6, 2026, `.uncede-work/native-notion/account-01` created a disposabl
 
 After migration and restoration of a disposable destination copy, the main CLI independently matched 22 findings and left one nonrequired sharing finding unresolved. Its verdict was `checked` for the declared scope. The separately compiled checker repeated the paired native check with the same result. These results are in `009-check.json` and `010-independent-check.json`. The actual source token was supplied privately, used only in the bounded runtime process, and removed from runtime when that process ended.
 
-The current standalone checker build under `.uncede-work/independent-build-v4` physically contained only artifact and checker sources. Its retained build and dependency metadata show no capture, migration, or main CLI dependency. Its executable SHA-256 is `c5c529891236194f562263e2e8ec54838dc2d3e7c29b03122db14b165fb36bd5`.
+The release09 standalone checker build under `.uncede-work/independent-build-v4` physically contained only artifact and checker sources. Its retained build and dependency metadata show no capture, migration, or main CLI dependency. Its executable SHA-256 is `c5c529891236194f562263e2e8ec54838dc2d3e7c29b03122db14b165fb36bd5`.
 
 The release09 CLI assessed the retained native capture in `account-01/run-03`, migrated into a fresh document, and exported `backup-03`. Its executable SHA-256 is `12a6a495207b884879076fd5e6dbf368d37f7288fa7e380e581f651015512667`. The backup manifest digest is `0cbb7fe0e45d8eb7026021b3f08a71ec32b4bcd4079fde6b8b1c41fbf83487eb`. This used retained evidence, not fresh source requests. Ordinary migration remained partial until source traces were explicitly admitted in a separate checking session.
 
-The `account-01/source-controls-02` run restored six disposable native documents and passed 39 control assertions. Both the current CLI and the separately built checker returned 22 matched findings for the healthy candidate. Every required obligation matched, and the nonrequired sharing finding remained unresolved. Both caught a wrong target between equal-name customers. Both also caught a constant Numeric formula whose initial result and formula metadata still matched. That failure required actual edit execution against the admitted native source traces. Probe restoration was checked. All 14 recorded inputs to the physical checker build still matched their retained hashes before reuse.
+The `account-01/source-controls-02` run restored six disposable native documents and passed 39 control assertions. Both the release09 CLI and the separately built checker returned 22 matched findings for the healthy candidate. Every required obligation matched, and the nonrequired sharing finding remained unresolved. Both caught a wrong target between equal-name customers. Both also caught a constant Numeric formula whose initial result and formula metadata still matched. That failure required actual edit execution against the admitted native source traces. Probe restoration was checked. All 14 recorded inputs to the physical checker build still matched their retained hashes before reuse.
 
 Full workspace verification for this build passed 99 Rust tests, formatting, strict Clippy, and the locked release build. The logs are `.uncede-work/verification/{tests-09,format-09,clippy-09,release-build-09}.log`. A separate read-only source review found no blocking defect in the creation recovery path under its explicit owner premise. Earlier reviews cover bounded effects, conditional reference writes, relation-observation conflicts, and capture-limit admission. Source review does not replace native execution.
 
@@ -66,4 +68,4 @@ Median elapsed seconds for Uncede were 0.845, 1.427, and 6.973 at those sizes. T
 - Recovery reconciles supported interrupted effects and conditionally recovers lost create responses under the stated owner premise. Missing or conflicting identity evidence, legacy journals without claims, and ambiguous backup imports stop without blind retries.
 - Small native backups and clean restores have run. Behavior near the 512 MiB bound is unverified.
 - The research campaign, minimized failures, and scoped loss-witness library remain incomplete. An omitted field alone cannot establish a loss witness.
-- Rust 1.89 is the declared minimum. Current verification uses Rust 1.99.1 and does not establish minimum-version compatibility.
+- Rust 1.89 is the declared minimum. That release09 verification used Rust 1.99.1 and does not establish minimum-version compatibility.

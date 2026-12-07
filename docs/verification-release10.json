@@ -1,0 +1,472 @@
+{
+  "format_version": 1,
+  "date": "2026-12-07",
+  "scope": "Release10 improvement over the retained, verified release09 baseline. Bounded Customers/Tasks Notion-to-Grist route.",
+  "review_base_commit": "b5829c71f3cf131edf15a245b6b925987c11456b",
+  "before": {
+    "checker_sha256": "c5c529891236194f562263e2e8ec54838dc2d3e7c29b03122db14b165fb36bd5",
+    "cli_sha256": "12a6a495207b884879076fd5e6dbf368d37f7288fa7e380e581f651015512667"
+  },
+  "after": {
+    "checker_sha256": "5aa148e6a676820830f4b0549d2f2bc7132df9ba2994e36d1f5dd98d1f97dfea",
+    "cli_sha256": "9a3c820185b7b06112753136cc35b372f6e41ec3c17fec1c3bc9e5e16584e821"
+  },
+  "tests": {
+    "rust_passed": 114,
+    "rust_failed": 0,
+    "benchmark_python_passed": 57,
+    "performance_python_passed": 2,
+    "format": "passed",
+    "strict_workspace_clippy": "passed",
+    "locked_release_build": "passed"
+  },
+  "independent_checker": {
+    "status": "passed",
+    "executable_sha256": "5aa148e6a676820830f4b0549d2f2bc7132df9ba2994e36d1f5dd98d1f97dfea",
+    "standalone_lock_sha256": "7f0cc86ab4221df5373629e73f6b7fb10ce67806fc3a99b172c2bf79bb816cf8",
+    "local_packages": [
+      "uncede-artifact",
+      "uncede-check"
+    ],
+    "dependency_packages": 154,
+    "source_files": 12,
+    "declared_msrv": "1.89",
+    "limitations": [
+      "The actual compiler version is in rustc-version.log. This run does not prove compilation on the declared MSRV.",
+      "Physical source and dependency-graph independence is established; hostile filesystem/toolchain isolation is not.",
+      "Normal Cargo registry downloads may occur. No application service or native product API is contacted by this harness.",
+      "This build does not establish native source/destination behavior or byte-for-byte reproducibility across machines."
+    ]
+  },
+  "actual_rust_toolchain": "1.99.1",
+  "native_controls": {
+    "destination": {
+      "assertions": 112,
+      "documents": 11,
+      "source": "synthetic API-shaped observations",
+      "destination": "stock native Grist 1.7.23"
+    },
+    "retained_native_source": {
+      "assertions": 74,
+      "documents": 10,
+      "paired_cases": [
+        "healthy",
+        "wrong-reference",
+        "frozen-formula",
+        "plus-three-formula",
+        "display-text-reference"
+      ],
+      "source_capture_sha256": "fd7d7a0700a15d54e59e60dce63774d3e171795ba835e75a935216d2d0790a30",
+      "unchanged_trace_objects": 17,
+      "unchanged_trace_bytes": 25252,
+      "source_requests": 0,
+      "llm_requests": 0,
+      "text_reference_boundary": "Structural counterexample against stored Text representation with verified correspondence. No edit sequence executed and zero probe writes. Other source edit cases use admitted original traces and disposable native probes."
+    },
+    "offline_native_backup": {
+      "namespace_assertions": 34,
+      "host_assertions": 5,
+      "external_ip_denial": "actual denied TCP connection in CLI network namespace",
+      "destination": "fixed admitted Grist origin outside that namespace",
+      "document_reload": "native force-reload, not server-process restart",
+      "fresh_native_source_equivalence": "unverified"
+    }
+  },
+  "frozen_benchmark": {
+    "unchanged_sources_sha256": {
+      "suite.json": "a7837660a230cf9aa9c03a5805fe053c16a154db0dc1f9e8d4729134b831f134",
+      "score.py": "ea3032348e034fd34193748514ac7e10a23605fbd6b6795bd421c68c72d04790",
+      "provenance.json": "7c48976e15a5f23156180b696c4e1fcb784a926ecd8bfe7e4f49e0c44af37ac0"
+    },
+    "before": {
+      "cases": {
+        "passed": 21,
+        "total": 39
+      },
+      "assertions": {
+        "passed": 59,
+        "total": 92
+      }
+    },
+    "after": {
+      "cases": {
+        "passed": 27,
+        "total": 39
+      },
+      "assertions": {
+        "passed": 70,
+        "total": 92
+      }
+    },
+    "newly_passed_cases": [
+      "D01",
+      "G06",
+      "G08",
+      "R05",
+      "R07",
+      "V01"
+    ],
+    "native_qualified_cases": {
+      "passed": 0,
+      "total": 39
+    },
+    "false_preservation_on_known_broken": 0,
+    "unexpected_matched_labels": 0,
+    "remaining_cases": [
+      {
+        "id": "P02",
+        "problems": [
+          "assertion differs: /findings/reference_after_rename"
+        ],
+        "missing_evidence_kinds": [
+          "native_source_trace"
+        ]
+      },
+      {
+        "id": "P03",
+        "problems": [
+          "assertion differs: /findings/reference_after_reassignment"
+        ],
+        "missing_evidence_kinds": [
+          "native_source_trace"
+        ]
+      },
+      {
+        "id": "P04",
+        "problems": [
+          "assertion differs: /findings/formula_edits"
+        ],
+        "missing_evidence_kinds": [
+          "native_source_trace"
+        ]
+      },
+      {
+        "id": "P05",
+        "problems": [
+          "case unavailable",
+          "assertion differs: /state/customers/count",
+          "assertion differs: /state/task/customer_code",
+          "assertion differs: /state/customer_active_by_code",
+          "assertion differs: /findings/identity"
+        ],
+        "missing_evidence_kinds": [
+          "native_source_snapshot"
+        ]
+      },
+      {
+        "id": "G01",
+        "problems": [
+          "case unavailable",
+          "missing/invalid assertion: /state/operand_knowledge",
+          "missing/invalid assertion: /findings/formula_edits"
+        ],
+        "missing_evidence_kinds": [
+          "candidate_report",
+          "native_destination_snapshot",
+          "native_source_snapshot"
+        ]
+      },
+      {
+        "id": "V02",
+        "problems": [
+          "case unavailable",
+          "missing/invalid assertion: /validation/duplicate_obligation",
+          "missing/invalid assertion: /validation/omitted_finding",
+          "missing/invalid assertion: /validation/unknown_finding"
+        ],
+        "missing_evidence_kinds": [
+          "candidate_report",
+          "submitted_contracts"
+        ]
+      },
+      {
+        "id": "O01",
+        "problems": [
+          "case unavailable",
+          "missing/invalid assertion: /state/task/customer_code",
+          "missing/invalid assertion: /state/task/double",
+          "missing/invalid assertion: /effects/required_external_successes"
+        ],
+        "missing_evidence_kinds": []
+      },
+      {
+        "id": "A01",
+        "problems": [
+          "case unavailable",
+          "missing/invalid assertion: /outcome",
+          "missing/invalid assertion: /effects/sensitive_row_writes"
+        ],
+        "missing_evidence_kinds": [
+          "candidate_report",
+          "destination_request_log",
+          "native_effective_access_observations"
+        ]
+      },
+      {
+        "id": "A02",
+        "problems": [
+          "case unavailable",
+          "missing/invalid assertion: /outcome",
+          "missing/invalid assertion: /effects/sensitive_row_writes"
+        ],
+        "missing_evidence_kinds": [
+          "candidate_report",
+          "destination_request_log",
+          "native_effective_access_observations"
+        ]
+      },
+      {
+        "id": "M03",
+        "problems": [
+          "assertion differs: /findings/reference_after_rename"
+        ],
+        "missing_evidence_kinds": []
+      },
+      {
+        "id": "M05",
+        "problems": [
+          "assertion differs: /findings/formula_edits"
+        ],
+        "missing_evidence_kinds": [
+          "native_source_trace"
+        ]
+      },
+      {
+        "id": "M08",
+        "problems": [
+          "case unavailable",
+          "missing/invalid assertion: /findings/formula_edits"
+        ],
+        "missing_evidence_kinds": [
+          "candidate_report",
+          "native_destination_trace",
+          "state_bindings"
+        ]
+      }
+    ],
+    "corrections": [
+      "Intermediate native-hybrid-07 incorrectly credited P05 after varying observation/insertion order without varying compiler-assigned row allocation. It is retained, not the accepted final result. Final08 keeps P05 unavailable.",
+      "M03 remains unpassed. The benchmark renames the captured target before checking, invalidating its captured identity evidence. Edit-probe admission stays closed. The separate stored-Text structural control does not claim executed rename evidence.",
+      "Baseline mapping-recipe and CSV reports are unavailable. Their missing reports are not measured silent loss or a migration ranking."
+    ]
+  },
+  "performance": {
+    "status": "measured",
+    "measured_trials": 30,
+    "excluded_profiles": 6,
+    "complete_native_row_audits": 36,
+    "paired_physical_checker_runs": 36,
+    "verified_phase_receipts": 108,
+    "timed_http_errors": 0,
+    "target_build_id": "sha256:74c08f783620b4bc4f05abccf1caab45705357c8cef56b6cfd220e481c367e3a",
+    "host": {
+      "cpu_models": [
+        "13th Gen Intel(R) Core(TM) i7-13620H"
+      ],
+      "cores": 16,
+      "platform": "Linux-7.3.4-arch1-1-x86_64-with-glibc2.44"
+    },
+    "scope": "Same-host alternating complete checked migrations, synthetic source and native Grist destination. Fresh runs/documents, warm uncontrolled OS/server caches.",
+    "cache_policy": "Fresh documents and runs; shared OS and native server caches warm and uncontrolled; profile trials excluded; process-owned proxies included equally.",
+    "order": "One excluded before/after pair, then five alternating before/after measured pairs per size. Fixed order within each pair.",
+    "measurements": {
+      "100": {
+        "tasks": 100,
+        "customers": 20,
+        "before": {
+          "median_child_cpu_seconds": 0.09761299999999999,
+          "median_ms": 845.936162,
+          "median_stdout_bytes": 1057441,
+          "range_ms": [
+            815.399609,
+            858.190266
+          ],
+          "runs": 5,
+          "timed_http_errors": 0,
+          "timed_requests": {
+            "119": 5
+          }
+        },
+        "after": {
+          "median_child_cpu_seconds": 0.09396499999999997,
+          "median_ms": 831.967681,
+          "median_stdout_bytes": 887640,
+          "range_ms": [
+            818.900814,
+            841.329269
+          ],
+          "runs": 5,
+          "timed_http_errors": 0,
+          "timed_requests": {
+            "119": 5
+          }
+        },
+        "median_reduction_percent": 1.65124528628438,
+        "overlapping_ranges": true
+      },
+      "1000": {
+        "tasks": 1000,
+        "customers": 200,
+        "before": {
+          "median_child_cpu_seconds": 0.39360300000000037,
+          "median_ms": 1313.619102,
+          "median_stdout_bytes": 10487107,
+          "range_ms": [
+            1297.679868,
+            1354.730046
+          ],
+          "runs": 5,
+          "timed_http_errors": 0,
+          "timed_requests": {
+            "119": 5
+          }
+        },
+        "after": {
+          "median_child_cpu_seconds": 0.3893830000000005,
+          "median_ms": 1289.346633,
+          "median_stdout_bytes": 8791447,
+          "range_ms": [
+            1269.812101,
+            1351.031655
+          ],
+          "runs": 5,
+          "timed_http_errors": 0,
+          "timed_requests": {
+            "119": 5
+          }
+        },
+        "median_reduction_percent": 1.8477554842986745,
+        "overlapping_ranges": true
+      },
+      "10000": {
+        "tasks": 10000,
+        "customers": 2000,
+        "before": {
+          "median_child_cpu_seconds": 3.858082999999999,
+          "median_ms": 7032.088483,
+          "median_stdout_bytes": 104783713,
+          "range_ms": [
+            6951.67853,
+            7085.454193
+          ],
+          "runs": 5,
+          "timed_http_errors": 0,
+          "timed_requests": {
+            "131": 5
+          }
+        },
+        "after": {
+          "median_child_cpu_seconds": 3.7858370000000043,
+          "median_ms": 6741.426356,
+          "median_stdout_bytes": 87829454,
+          "range_ms": [
+            6618.869847,
+            6908.661598
+          ],
+          "runs": 5,
+          "timed_http_errors": 0,
+          "timed_requests": {
+            "131": 5
+          }
+        },
+        "median_reduction_percent": 4.13336845380534,
+        "overlapping_ranges": false
+      }
+    },
+    "native_requests_per_trial": {
+      "100": 119,
+      "1000": 119,
+      "10000": 131
+    },
+    "native_work_equality": "Request counts, request bytes, inserted rows and action shapes equal across both builds and every trial at each size.",
+    "tuning": "Borrowed typed JSON serialization into a locked 64 KiB buffer, compact default, explicit --pretty. The after build also includes reporting fixes, so timings do not isolate serialization alone.",
+    "attribution_limit": "Excluded Python profiles and 100 ms process-tree samples do not identify individual Rust instruction costs.",
+    "ranking": "No held-out, external, production or market ranking established."
+  },
+  "reviews": {
+    "baseline": "b5829c71f3cf131edf15a245b6b925987c11456b",
+    "standards": {
+      "findings": 1,
+      "worst_priority": "P2",
+      "finding": "Retain known relation multiplicity from an incomplete property-page response",
+      "status": "fixed; final root diff inspection and full tests passed"
+    },
+    "spec": {
+      "findings": 1,
+      "worst_priority": "P2",
+      "finding": "G08 must preserve observed unsupported multiplicity in frozen inventory",
+      "status": "same defect fixed; final root diff inspection and full tests passed"
+    },
+    "review_boundary": "Separate read-only source reviews. Neither reviewer executed native controls or performance trials. Root verified the small review fix without creating another review delegate.",
+    "cause": "Incomplete property pagination produced a gap before members were decoded.",
+    "fix": "Inventory two distinct schema-bound members within an actual response independently of completeness. Retain contributing receipt IDs, unresolved value and pagination gap. Do not union unrelated single-target observations.",
+    "sha256": {
+      "crates/check/src/source.rs": "48bcbc87a45b27a62f9cbc64f2861385e72e876688ce848fcbda62729f4a4d40",
+      "crates/check/tests/checking.rs": "e7388966d21a7ff4cdb2b82d1cc4972eb5967ed03ff340ea98116d5db0903280"
+    }
+  },
+  "source_sha256": {
+    "Cargo.toml": "4ff1c157d6352f18c8aef4f6390e9d36624424d6b2f4eb22d5acaa093066aaa3",
+    "Cargo.lock": "a1d609bfd91df79756feb3a3e35e0cd1f9aa1ff8d5b8d564725f57329f2846c6",
+    "crates/artifact/src/lib.rs": "f8d58a02017bf23023509adb1b39925e2b6ba1e3bb6fbaf30eaf041e0eb95b70",
+    "crates/capture/src/fixture.rs": "bbbba14e79567760379cd8d0cf4f3c7c0a029122c8ad9b901154750730fba493",
+    "crates/capture/src/lib.rs": "6ba424ff8f50ae67dab77a576dcc2d0a4f55680c55c8123a3bd2450ba6dc5289",
+    "crates/capture/src/notion.rs": "83f778de1d38c309cdd8cbf6ed573b968dc1fe75e3d9b168f6b989af9d958983",
+    "crates/capture/src/provision.rs": "b9c5a7b6bada2e1d78f1bc4272b56ca4c751201b96f96e3512fa20238a17f12d",
+    "crates/capture/src/source_journal.rs": "1beaa49c5e0705fb877504583765ac8ff65b51b3298b976154539df46f80c005",
+    "crates/capture/src/source_trace.rs": "65ae587b20d2fe244c9e741b810a58e48e096d8897686ce7e18ca84d624b03c5",
+    "crates/capture/src/source_write_tests.rs": "2632bb66811e8818bfcf9e35a71b2781603296f641e5f9eb3a93a23e74a27b9b",
+    "crates/capture/src/write_transport.rs": "4196f397c3e6cc30c26be26d208ea93b027f5fecd435be9c557f387c1a9f2ae0",
+    "crates/check/src/bin/exitcheck.rs": "01f0b4290dcb4e6b898744cb12f3a1613c1b1bf86e5bac116f8901b49307c88c",
+    "crates/check/src/grist.rs": "c5fed83a356a5e4d475a685a18b2bfbb08c07849b3acbf81cbeb933bdcce2a88",
+    "crates/check/src/lib.rs": "eeb25ab07f033668642c19f9e2f771d023e8dcededfb1dcc9293337e91e35e29",
+    "crates/check/src/numeric.rs": "822863bd416617c039beb0edfebd0bf2464c6cded327ff1b79b4f3bb1425480e",
+    "crates/check/src/probe.rs": "4f76195a189c956982ec2144f864b69ef6f18d34a43ed672171b52ea8740fafb",
+    "crates/check/src/source.rs": "48bcbc87a45b27a62f9cbc64f2861385e72e876688ce848fcbda62729f4a4d40",
+    "crates/check/src/source_tests.rs": "db2de8befb55e9827bc8e3bc54acd560300a388ecb17353c2fafcfee01808d1c",
+    "crates/check/tests/checking.rs": "e7388966d21a7ff4cdb2b82d1cc4972eb5967ed03ff340ea98116d5db0903280",
+    "crates/cli/src/main.rs": "46f15fa7e04aca41dd4ddd2a92357e44b5b3154dd50655ce24f2b5e8fb02856e",
+    "crates/cli/src/output.rs": "0422c5035db73ad06358a97fcc8a3ef5e325ee0631e27c7b263c434c9d637feb",
+    "crates/cli/tests/offline_output.rs": "26c37ea0601330e2813bb577241a1e695255d5209a75cdbf024d373e3d5c2b66",
+    "crates/migrate/src/assessment_tests.rs": "4fb0106f1c3baccfddd24d1657ef4a4e91b1d065ac665ac6a70b6635249b579a",
+    "crates/migrate/src/create.rs": "b1824abb8efb3afa02ce12c26a181e6450535df93206d00ef9e45d4d8733abe4",
+    "crates/migrate/src/create_tests.rs": "0162f68f5309cb3519efeefbe09fa2963295bb04bfdfa3caf8125459cb98e6f4",
+    "crates/migrate/src/grist.rs": "f6c6c83af8c32b5bee2a016f579b61ca5f27cb4c01780f4d41f2f038173d31db",
+    "crates/migrate/src/journal.rs": "49b36e3a083756d7eafbced702bad8100237eff5bb4dc1564234963f7f9f7bb4",
+    "crates/migrate/src/lib.rs": "c765402edb748b95cc501b7147e5ef6002daae6ee30f79dccb95bf2f3bb2e7c4",
+    "crates/migrate/src/lower.rs": "c46086a2668300cfcd5b811671e690f4804fa5f3136207958bc8c5eefc464ced",
+    "crates/migrate/src/numeric.rs": "98b90dee6a8a4a2ffa3bff2b7953720f8b668f8e8f2b0748e6070494d9ca577d",
+    "crates/migrate/src/protocol_tests.rs": "5f327efe3ec6b16af203d0f847e9e436f8a1198b16e3e4df4ecf5daf1af45c2e",
+    "crates/artifact/Cargo.toml": "c26bd791b459fa8fe1746030bab3f673909b376114ed154dadb5f8fea58fd11f",
+    "crates/capture/Cargo.toml": "f205b4c1ece7a14453ae36031ed51cf6ade40876828d4022dee4c580b4138b8f",
+    "crates/check/Cargo.toml": "3a9106e3217be50547db1c74b377d34b723e535d07fa2a739dde19a6feef25ef",
+    "crates/cli/Cargo.toml": "bc2c458db4fc83623001a5a846926ec833b543c55950a38d940b6848029876b6",
+    "crates/migrate/Cargo.toml": "38a17e2cccf8665e4faaf384715bf3e8a8e98759f31d0c7986f847753ab5f1e8"
+  },
+  "retained_private_evidence_sha256": {
+    ".uncede-work/improvement-01/checks/final-v7.json": "28975d5cf49507281e2ace243ab3c7fe876d9175ee3e592069fdbf357bd2de18",
+    ".uncede-work/improvement-01/review/resolution.json": "1c51ea060889214269ce8f0ee22e1734ac0580c24e2681086796b1240d9dbb89",
+    ".uncede-work/native-proof/native-api-09/result.json": "a2bb99d9dc3953f8004ea965385b765eb4833e219414f226451ea360f18dc243",
+    ".uncede-work/native-notion/account-01/current-06-trace-closure.json": "ab3250e83b5814c49ae67a0295521a8fddc3a9e63605e75d71d259c5b2c38fd0",
+    ".uncede-work/native-notion/account-01/source-controls-05/result.json": "f782abac9d725e660ed998e3c6db40f3b9091165dbd6267aca35a261032dc547",
+    ".uncede-work/offline-proof-08-native/result.json": "3c5cbd2020bb559afb0ce88ce3e07e0eb17dea3b13b1f9aad8d4f0855bd321be",
+    ".uncede-work/offline-proof-08-native/namespace/result.json": "ad027eb36c57fd2ecc7583d1c9ce0118b81f6414b4a7c9b182a9334fb25f4f7c",
+    ".uncede-work/benchmark-runs/native-hybrid-08/summary.json": "9d2fb08aa755d1aee8da39304ef8b83c58c8ff35779339099c9559555744e05d",
+    ".uncede-work/benchmark-runs/native-hybrid-08/uncede/score.json": "b958b0b6191df037659aaef977b2ec1b476efe4290623b896b646c2431db667b",
+    ".uncede-work/performance/compare-final-01/comparison.json": "d579ffcfa7e75122114a6a0e85e2d2b816b90e15a0cf3ff6ff003ed85c5d1def",
+    ".uncede-work/performance/compare-final-01/limiter-review.json": "c79efc134ec7496f1e651df40c899bdf45e88bee628dc29967a0094574956491",
+    ".uncede-work/performance/compare-final-01/summary.json": "335b239c0f7690fcc7b2f8d5f293d7e1b06566949d8cdce27ba8bfef695d255c",
+    ".uncede-work/performance/compare-final-01/validation.json": "98c5c449c12466e7e329ba58d67bff9d9b609195f81c60386675e9e4c667a795",
+    ".uncede-work/performance/compare-final-01/receipt-index.json": "1d671962f3e3ed2046f0d3dd0c0340acca32a443b652fd56365abc35b77de0b2",
+    ".uncede-work/independent-build-v7/result.json": "53321886b3212f3175db58f10d0e3190f70c5f22cdac47ea152c86ba30f1e3ac"
+  },
+  "evidence_distribution": "Raw native account captures, private work files, runtime state, credentials and compiled binaries are not committed. Paths and hashes identify retained local evidence; a fresh reproduction needs its own explicitly authorized disposable scope.",
+  "remaining_limits": [
+    "Only the bounded integer-doubling formula family with signed 32-bit inputs is supported.",
+    "Sharing reconstruction, rich page content and multi-target relation translation remain out of scope.",
+    "Capture is not an atomic workspace snapshot. Missing evidence remains unresolved.",
+    "Creation recovery requires its disclosed exclusive-owner premise.",
+    "Large backups near the 512 MiB bound, the research campaign and a loss-witness library remain unverified.",
+    "Declared Rust 1.89 minimum is not verified by this Rust 1.99.1 run."
+  ]
+}

@@ -10,11 +10,17 @@ The first route supports plain text titles and rich text, numbers, checkboxes, r
 
 ## Current status and historical evidence
 
-For the historical `release09` build, the disposable native Notion route passed capture, migration, paired edit checks, standalone checker execution, backup, and restoration. That `release09` run passed the declared reference and formula checks while leaving source sharing unresolved. Fixes and performance work are currently in progress, so the `release09` results in [verification status](docs/verification.md) apply only to that historical build. They do not claim a new benchmark score, general Notion compatibility, or speedups for current builds.
+`release10` builds on the retained `release09` baseline with verified checker reporting fixes, compact streaming JSON output, and updated native/benchmark evidence. Both [release10 verification](docs/verification-release10.md) and its machine record [verification-release10.json](docs/verification-release10.json) cover the current accepted evidence, while [historical release09 verification](docs/verification.md) keeps the earlier `release09` record intact. Do not attribute `release09` results to current builds or claim general Notion compatibility or rankings.
+
+- **Workspace checks and standalone checker.** `114` Rust tests, `57` benchmark Python tests, `2` performance Python tests, formatting, strict workspace Clippy, and the locked release build passed on Rust `1.99.1`. The physical standalone checker `exitcheck` built from only `uncede-artifact` and `uncede-check` (`12` source files, `154` dependency packages).
+- **Native destination and retained source controls.** `native-api-09` passed `112` assertions across `11` fresh documents on stock Grist `1.7.23` from synthetic source observations. `source-controls-05` passed `74` assertions across `10` fresh documents covering five paired cases (`healthy`, `wrong-reference`, `frozen-formula`, `plus-three-formula`, and `display-text-reference`) against the retained 15-observation native Notion capture and unchanged 17-object trace closure with zero fresh Notion or LLM requests. Both `uncede` and standalone `exitcheck` agreed, and probes restored. `display-text-reference` is an explicit structural missing-`Ref:` disproof with no executed edit sequence and zero probe writes.
+- **Offline restoration and frozen benchmark.** `offline-proof-08-native` passed `34` namespace assertions and `5` host assertions with an actual denied external TCP connection and native `force-reload` outside the CLI namespace, leaving fresh native source equivalence unverified and without a server restart. Frozen benchmark `native-hybrid-08` passed `27` of `39` protocol cases and `70` of `92` assertions, up from `21/39` and `59/92` in `release09`, with `D01`, `G06`, `G08`, `R05`, `R07`, and `V01` newly passing, `0` native-qualified cases, `0` false preservation verdicts on broken cases, and `12` remaining unpassed or unavailable cases.
+- **Same-host alternating performance.** `compare-final-01` compared immutable `release09` and `release10` binaries across `6` excluded profiles and `30` measured alternating pairs at `100`, `1,000`, and `10,000` tasks, passing all `36` native row audits and paired `exitcheck` runs with `0` timed HTTP errors and equal native request counts (`119`, `119`, `131`). Median elapsed times moved from `845.94 ms` to `831.97 ms` (`-1.651%`, overlapping ranges), `1313.62 ms` to `1289.35 ms` (`-1.848%`, overlapping ranges), and `7032.09 ms` to `6741.43 ms` (`-4.133%`), with `16.2%` smaller stdout at `10,000` tasks. Because `release10` also includes reporting fixes and runs share warm uncontrolled caches on one host, this does not isolate serialization alone or establish a market ranking.
+- **Checker reporting and contract digests.** Fixes for unsupported-formula edit obligations (`G06`), multi-target relation inventory (`G08`), and transformed-observation byte-equality disclosure (`D01`) change regenerated `BehaviorContract` digests for captures with those features. Reassess affected older captures before checking with current builds rather than reusing prior contracts, and keep historical `release09` evidence, contracts, and binaries untouched.
 
 ## Build and try a synthetic fixture
 
-The declared minimum Rust version in `Cargo.toml` is `1.89`, though `release09` builds used Rust `1.99.1` and `1.89` has not been independently exercised.
+The declared minimum Rust version in `Cargo.toml` is `1.89`, though `release09` and `release10` builds used Rust `1.99.1` and `1.89` has not been independently exercised.
 
 ```sh
 cargo build --release --locked --workspace
@@ -52,6 +58,14 @@ Exit codes follow the outcome:
 - `2` means `partial` from `check` or `migrate`, or an incomplete `notion probe` session. Missing native source traces leave edit obligations unresolved even when captured values match.
 - `3` means `assess` blocked the migration before destination writes.
 - `1` means an operational, artifact, or restoration error.
+
+### JSON output and compatibility
+
+Both `uncede` and standalone `exitcheck` emit compact single-line JSON terminated by a newline on `stdout` by default. Pass the global `--pretty` flag before or after the subcommand, for example `uncede --pretty inspect --capture captures/demo` or `exitcheck --pretty ...`, to emit indented JSON instead.
+
+- **Key order and whitespace.** Both binaries serialize typed output structures directly rather than sorted JSON map objects, so object keys follow struct field declaration order and default compact output omits extra whitespace. Parse JSON rather than matching raw whitespace or key ordering.
+- **Partial streaming output on failure.** `stdout` is streamed through a 64 KiB buffer without building the full output string in memory. An I/O, flush, or serialization error can leave partial output on `stdout` before writing an error to `stderr` and exiting with code `1`. Check the exit code before parsing `stdout`.
+- **Persisted digests unchanged.** Compact output and `--pretty` affect `stdout` only. Content-addressed objects under `objects/` and `.ref` files keep their existing serialization and SHA-256 digests unchanged.
 
 ## Run against a disposable Notion fixture
 
@@ -125,11 +139,12 @@ The checker has no capture or migration dependency and builds from only `crates/
 
 Focused scripts in `tools/` and `benchmarks/` target explicitly designated disposable resources:
 
-- [Verification status](docs/verification.md) records the historical `release09` evidence and remaining open limits.
+- [Release10 verification](docs/verification-release10.md) and [verification-release10.json](docs/verification-release10.json) record the accepted `release10` evidence and remaining limits.
+- [Historical release09 verification](docs/verification.md) retains the `release09` baseline evidence untouched.
 - [Native Grist integration](tools/README-native.md) exercises edits, discarded responses, concurrent edits, and portable restoration.
-- [Native source controls](tools/README-source-controls.md) test healthy, wrong-reference, and frozen-formula destinations against retained Notion traces.
+- [Native source controls](tools/README-source-controls.md) run five paired destination controls (`healthy`, `wrong-reference`, `frozen-formula`, `plus-three-formula`, and `display-text-reference`) against retained Notion traces.
 - [CLI network denial](tools/README-offline.md) tests restoration and editing with no external route in the CLI process tree.
 - [Adversarial benchmarks](benchmarks/README.md) retain fixed denominators, baseline outputs, and raw evidence.
-- [Performance measurements](tools/README-perf.md) enforce equal work, excluded profiling, and repeated runs.
+- [Performance measurements](tools/README-perf.md) cover `perf_route.py` recipe comparisons and `perf_compare.py` alternating `before`/`after` build comparisons, enforcing equal work, excluded profiling, repeated runs, and full native audits.
 
 Design references and domain definitions live in [architecture](docs/architecture.md), [type sketch](docs/type-sketch.md), [rationale](docs/rationale.md), [GLOSSARY.md](GLOSSARY.md), and [architecture review evidence](docs/review-evidence.md). Their proposed interfaces are design sketches rather than the CLI reference.
