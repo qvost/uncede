@@ -4,6 +4,8 @@ This record documents the accepted `release10` verification built on the retaine
 
 Raw native account captures, `.uncede-work/` private evidence, runtime state, credentials, and compiled binaries are not committed. Paths and SHA-256 digests below identify retained local evidence; reproducing native or performance runs requires your own explicitly authorized disposable scope.
 
+The commands below show the recorded workflow. Use fresh output paths when reproducing it. For process-tree CPU sampling, set `GRIST_SERVER_PID` to the stable ancestor PID of your native Grist instance.
+
 ## Binaries and workspace checks
 
 | Artifact | Release09 (`before`) SHA-256 | Release10 (`after`) SHA-256 |
@@ -51,18 +53,18 @@ The fixed public suite, scorer, and provenance files remain unchanged (`suite.js
 
 - **Accepted final score.** `native-hybrid-08` (`summary.json` `9d2fb08aa755d1aee8da39304ef8b83c58c8ff35779339099c9559555744e05d`, `uncede/score.json` `b958b0b6191df037659aaef977b2ec1b476efe4290623b896b646c2431db667b`) passed `27` of `39` protocol cases and `70` of `92` protocol assertions, compared to `21/39` cases and `59/92` assertions in `release09` (`native-hybrid-06`).
 - **Newly passed cases.** `D01`, `G06`, `G08`, `R05`, `R07`, and `V01`.
-- **Safety and qualification counts.** `0` of `39` native-qualified cases, `0` false preservation verdicts on known broken cases, and `0` unexpected matched labels.
+- **Safety and qualification counts.** `0` of `39` native-qualified cases, `0` false matched findings on known broken obligations, and `0` unexpected matched labels.
 - **Remaining 12 cases.** `P02`, `P03`, `P04`, and `M05` differ on edit/rename/reassignment findings because native source traces are absent in this hybrid run. `M03` remains unpassed because the benchmark renames the captured target before checking, invalidating captured target identity, so the global edit-probe gate stays closed; the separate stored-`Text` structural control does not fabricate temporal execution. `P05` remains unavailable because full row-allocation permutation is absent despite a partial observation/insertion-order experiment; intermediate `native-hybrid-07` mistakenly credited `P05` and is retained but not accepted final. `G01`, `V02`, `O01`, `A01`, `A02`, and `M08` remain unavailable; exact missing evidence kinds are listed in [verification-release10.json](verification-release10.json).
 - **Contract compatibility and baselines.** `G06` retains unsupported-formula edit obligations unresolved, `G08` retains observed multi-target multiplicity with pagination gaps, and `D01` records a transformation manifest with explicit unresolved `source:native_channel_byte_equality`. Reassess affected older inventories against current builds while keeping historical `release09` evidence, contracts, and binaries untouched. `manual-native` (`9/92` assertions) and `csv-frozen` (`4/92` assertions) lack preservation reports, so missing reports are not a fair full-score migration ranking.
 
 ```sh
-python3 benchmarks/run.py --cli target/release/uncede --workspace 5 --out .uncede-work/benchmark-runs/native-hybrid-08 --systems uncede,manual-native,csv-frozen --execute-disposable
+python3 benchmarks/run.py --cli target/release/uncede --workspace 4 --out .uncede-work/benchmark-runs/native-hybrid-08 --systems uncede,manual-native,csv-frozen --execute-disposable
 python3 benchmarks/verify.py .uncede-work/benchmark-runs/native-hybrid-08
 ```
 
 ## Performance comparison (`compare-final-01`)
 
-`tools/perf_compare.py` ran `6` excluded profiling trials and `30` measured alternating `before` (`release09`) and `after` (`release10`) pairs across `100`, `1,000`, and `10,000` tasks (`customers = tasks / 5`). Every trial passed complete native row audits and paired standalone `exitcheck` checks outside the timer, with `108` verified phase receipts, `0` timed HTTP errors, and equal native request counts (`119`, `119`, `131`), request bytes, inserted rows, and action shapes across both builds.
+`tools/perf_compare.py` ran `6` excluded profiling trials and `30` measured trials in `15` alternating `before` (`release09`) and `after` (`release10`) pairs, five pairs each at `100`, `1,000`, and `10,000` tasks (`customers = tasks / 5`). Every trial passed complete native row audits and paired standalone `exitcheck` checks outside the timer, with `108` verified phase receipts, `0` timed HTTP errors, and equal native request counts (`119`, `119`, `131`), request bytes, inserted rows, and action shapes across both builds.
 
 | Tasks (Customers) | Before median ms (range) | After median ms (range) | Median reduction | Before / After stdout bytes | Overlapping ranges |
 | --- | --- | --- | --- | --- | --- |
@@ -81,7 +83,7 @@ Scope and limits for `compare-final-01` (`comparison.json` `d579ffcfa7e75122114a
 - No held-out, external, production, or market ranking is established.
 
 ```sh
-python3 tools/perf_compare.py --before-cli .uncede-work/releases/local-09/bin/uncede --before-checker .uncede-work/releases/local-09/bin/exitcheck --after-cli .uncede-work/releases/local-10/bin/uncede --after-checker .uncede-work/releases/local-10/bin/exitcheck --workspace 5 --target-build-id sha256:74c08f783620b4bc4f05abccf1caab45705357c8cef56b6cfd220e481c367e3a --out .uncede-work/performance/compare-final-01
+python3 tools/perf_compare.py --before-cli .uncede-work/releases/local-09/bin/uncede --before-checker .uncede-work/releases/local-09/bin/exitcheck --after-cli .uncede-work/releases/local-10/bin/uncede --after-checker .uncede-work/releases/local-10/bin/exitcheck --workspace 5 --server-pid "$GRIST_SERVER_PID" --sizes 100,1000,10000 --repetitions 5 --target-build-id sha256:74c08f783620b4bc4f05abccf1caab45705357c8cef56b6cfd220e481c367e3a --out .uncede-work/performance/compare-final-01
 python3 tools/perf_compare.py --summarize .uncede-work/performance/compare-final-01 --limiter-review .uncede-work/performance/compare-final-01/limiter-review.json
 ```
 
