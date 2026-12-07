@@ -1,0 +1,456 @@
+{
+  "format_version": 1,
+  "date": "2026-12-07",
+  "scope": "Release11 verification over baseline HEAD ba7b1703894feee075444059a3f7f5b484922a50. Bounded Customers and Tasks Notion-to-Grist route.",
+  "baseline_head": "ba7b1703894feee075444059a3f7f5b484922a50",
+  "accepted_source_snapshot": {
+    "path": ".uncede-work/completion-11/review-snapshot-02.json",
+    "sha256": "62978ed66380e55980b267dd2bfb84dea7b0791d2fb0a49c7601578b00556928",
+    "previous_snapshot_sha256": "b50666b6c9e4a5bee925e44d65009fd3f9979115211eb4830086575b060d022e",
+    "working_files_sha256": "8c795278da3821a5f5e18a0cc9bc897f3488af7c886445445fce730d4d0f272d",
+    "file_count": 205,
+    "source_changed_during_final_runs": false
+  },
+  "historical_references": {
+    "release09_markdown": "docs/verification.md",
+    "release10_markdown": "docs/verification-release10.md",
+    "release10_json": "docs/verification-release10.json",
+    "note": "Prior release09 and release10 records, including the release10 compare-final-01 performance trials, remain historical and must not be attributed to release11."
+  },
+  "final_acceptance_artifacts": {
+    "final_evidence": {
+      "path": ".uncede-work/completion-11/final-evidence-01.json",
+      "sha256": "fc5b30defcf29f596ad6a4721208a1be3a08040f86fafe46994b7db143ceca51"
+    },
+    "final_evidence_addendum": {
+      "path": ".uncede-work/completion-11/final-evidence-addendum-01.json",
+      "sha256": "65fe6b99c3400f5f9c8ec079b4ed82ebf7c25913ce68a43c00de49fbac5bcef1"
+    },
+    "execution_launch": {
+      "path": ".uncede-work/completion-11/final-execution-01/launch.json",
+      "sha256": "cd2f2c5e78dbc0b9736bf8f5f5b3568b72d7a8fb607411c083fd0102394e724b"
+    },
+    "execution_result": {
+      "path": ".uncede-work/completion-11/final-execution-01/result.json",
+      "sha256": "546a498e1ef578232de5b3432c95fd0df48cd31dfa3b4cf3ff261a815cb31e68"
+    },
+    "verification_commands": {
+      "path": ".uncede-work/completion-11/final-execution-01/verification-commands.json",
+      "sha256": "4cc19e4ad119e9037578894ad6c912066d59d2b8ef9ab55471a5bae963dbef8c"
+    },
+    "verify_output": {
+      "path": ".uncede-work/completion-11/final-execution-01/verify.json",
+      "sha256": "1ffcb95c3c21078744b7b8ad9ff8add75f9dc93c05a269dc1efe66efdd23d67e"
+    },
+    "verification_result": {
+      "path": ".uncede-work/completion-11/final-execution-01/verification-result.json",
+      "sha256": "1ca7d2aae75271f21f394dec861f87258f2c984137aa2af4767d13c0adbf846a"
+    }
+  },
+  "builds": {
+    "manifest": {
+      "path": ".uncede-work/completion-11/final-tools-01/result.json",
+      "sha256": "e20d82b927e8f9bfef21477190807005d530a4e61fa895557e64915371ece13b"
+    },
+    "command_receipts": {
+      "path": ".uncede-work/completion-11/final-tools-01/commands.json",
+      "sha256": "21eab492e260e91b41752ee886b88fee432e71f86e4927d48561fe003666de36"
+    },
+    "uncede": {
+      "bytes": 10230072,
+      "sha256": "da158e535b7c3bfd3609509acb1bf6260896c19d111432651d52b18bb40dd3f9"
+    },
+    "validate_inventory": {
+      "bytes": 653576,
+      "sha256": "490493d8be1dab3a6361f46df93ac05126261f8cf4b2cfffd97623af37104d26"
+    },
+    "stale_probe": {
+      "bytes": 5608896,
+      "sha256": "ad024e9353c762a872e2060483cfda10c27febf1006035de0463ad2a2011b9cc"
+    },
+    "limitations": "Built with host Cargo and normal registry cache. Does not establish cross-machine byte reproducibility."
+  },
+  "independent_checker": {
+    "status": "passed",
+    "manifest": {
+      "path": ".uncede-work/completion-11/standalone-checker-01/result.json",
+      "sha256": "cb9edc2189850c3996924c3e494ee96f68dd16c6fbe6698369376cded10553aa"
+    },
+    "executable_bytes": 5501752,
+    "executable_sha256": "9c8568f7f17da1bcc2b2eb37bbf0c839b983d20c49f384e361d47e6df7056d58",
+    "standalone_lock_sha256": "7f0cc86ab4221df5373629e73f6b7fb10ce67806fc3a99b172c2bf79bb816cf8",
+    "local_packages": [
+      "uncede-artifact",
+      "uncede-check"
+    ],
+    "dependency_packages": 154,
+    "source_files": 18,
+    "actual_rust_toolchain": "1.99.1",
+    "declared_msrv": "1.89",
+    "limitations": [
+      "Compiled with host rustc 1.99.1; declared MSRV 1.89 is not verified.",
+      "Establishes physical source and Cargo dependency separation, not hostile toolchain or filesystem isolation.",
+      "Normal Cargo registry downloads may occur. No application service or native product API is contacted by the build.",
+      "Does not establish native source or destination behavior or cross-machine byte reproducibility."
+    ]
+  },
+  "tests": {
+    "rust_passed": 126,
+    "rust_failed": 0,
+    "rust_suite_breakdown": {
+      "uncede_artifact": 3,
+      "contract_inputs": 2,
+      "uncede_capture": 30,
+      "uncede_check_lib": 12,
+      "exitcheck": 2,
+      "checking": 23,
+      "finding_inventory": 3,
+      "uncede_cli": 5,
+      "offline_output": 1,
+      "uncede_migrate": 45
+    },
+    "rust_log": {
+      "path": ".uncede-work/completion-11/rust-tests-final-pre-review.log",
+      "sha256": "714d4030dba66a2b449ab973fa537bacbad25ad17ec74a61ffd672385802f687"
+    },
+    "restart_tool_python_passed": 3,
+    "restart_tool_log": {
+      "path": ".uncede-work/completion-11/restart-tool-tests-final-pre-review.log",
+      "sha256": "921b60a7fd52e978fbb551cacd29df2d6708879400278e1fcc70fceeb0c6f8e0"
+    },
+    "strict_workspace_clippy": "passed",
+    "clippy_log": {
+      "path": ".uncede-work/completion-11/rust-clippy-final-pre-review.log",
+      "sha256": "834eb71551322b9e1638e0ffd6a67c1f2e23bdeafb379d344fb0adc1ce9632c2"
+    },
+    "benchmark_python_passed": 120,
+    "benchmark_python_log": {
+      "path": ".uncede-work/completion-11/python-tests-review-fixes-01.log",
+      "sha256": "d22e21cfb20a5b5e09a1104bcad074235a93934ceff458387bd5b836b41de682"
+    },
+    "benchmark_python_warnings_disclosed": "Includes an existing unclosed SQLite ResourceWarning in benchmark Python unit tests.",
+    "format": "passed",
+    "git_diff_check": "passed",
+    "currency_note": "Rust tests, restart-tool tests, and strict workspace Clippy ran before the 6 Python-only review fixes. All Rust files remained identical in review-snapshot-02.json."
+  },
+  "standalone_native_check": {
+    "status": "passed",
+    "verdict": "checked",
+    "required_matched": 22,
+    "candidate_unchanged": true,
+    "probe_tables_restored": true,
+    "formula_results": [
+      14,
+      -14,
+      0,
+      -4294967296,
+      4294967294
+    ],
+    "source_api_access": false,
+    "source_origin": "native",
+    "comparison_scope": "One retained native Customers and Tasks fixture and declared edit sequences only.",
+    "result": {
+      "path": ".uncede-work/completion-11/standalone-native-01/result.json",
+      "sha256": "c6b93383ad33dff44e72600546c7e9c3625af971e427e31f28b3f8c1c6a29e01"
+    },
+    "integrity": {
+      "path": ".uncede-work/completion-11/standalone-native-01/integrity.json",
+      "sha256": "2ddc2bf111d8585b00be58df668910aca2890cc7ff1efaa7fd50b1fc16ef2245",
+      "indexed_files": 324,
+      "count_boundary": "The 324 indexed files already include the 225-object destination CAS closure; do not sum 324 and 225."
+    },
+    "destination_closure": {
+      "path": ".uncede-work/completion-11/standalone-native-01/evidence/00062-native-standalone-object-closure.json",
+      "sha256": "99af5db7a71b90433f45bc739c527b27ec3c065a9be72f98cd021926e5809a06",
+      "distinct_objects": 225,
+      "bytes": 154951,
+      "edges": 608
+    }
+  },
+  "frozen_benchmark": {
+    "run_summary": {
+      "path": ".uncede-work/benchmark-runs/completion11-01/summary.json",
+      "sha256": "09ef086355b1be95514d620bb68bf7c8f7a055de5a25dc6a1b45c3c101b604a0"
+    },
+    "unchanged_sources_sha256": {
+      "suite.json": "a7837660a230cf9aa9c03a5805fe053c16a154db0dc1f9e8d4729134b831f134",
+      "score.py": "ea3032348e034fd34193748514ac7e10a23605fbd6b6795bd421c68c72d04790",
+      "provenance.json": "7c48976e15a5f23156180b696c4e1fcb784a926ecd8bfe7e4f49e0c44af37ac0"
+    },
+    "indexed_files_verified": {
+      "total": 8357,
+      "uncede": {
+        "files": 7786,
+        "integrity_sha256": "157700749285551909166fa692791e7ae80de234d6e7b82a9cb9b6d57ce0cbdb"
+      },
+      "manual-native": {
+        "files": 283,
+        "integrity_sha256": "c34245d82bb5d5d109098b49cfaafcf9080d1c1328e4dd0b2c6ab3206d420d1d"
+      },
+      "csv-frozen": {
+        "files": 288,
+        "integrity_sha256": "a2aca6c42a44d54d9758a573d635fb31ca5313a5518b1c026bc1558edfffac04"
+      }
+    },
+    "prior_release10_historical": {
+      "cases_passed": 27,
+      "cases_total": 39,
+      "assertions_passed": 70,
+      "assertions_total": 92
+    },
+    "newly_passed_cases_since_release10": [
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "G01",
+      "V02",
+      "O01",
+      "A01",
+      "A02",
+      "M03",
+      "M05",
+      "M08"
+    ],
+    "systems": {
+      "uncede": {
+        "protocol_cases_passed": 39,
+        "protocol_cases_total": 39,
+        "protocol_assertions_passed": 92,
+        "protocol_assertions_total": 92,
+        "evidence_class": "hybrid",
+        "native_qualified_cases": 0,
+        "retained_native_source_evidence": true,
+        "scorer_exit_code": 0,
+        "score_sha256": "816554910f76b9f2680b2d6d92d1759b185187bd9e02628ed38d0b8adbc07057",
+        "results_sha256": "2c319cf7116ef71705d069d5c54a5170a52d63a8ef98d8d6aa7c6e2a01e6c4df",
+        "measurements_sha256": "067c9ffd0932b1353042958b21e6632ccd3c5428a255b5902f21a794c5f2780b"
+      },
+      "manual-native": {
+        "protocol_cases_passed": 0,
+        "protocol_cases_total": 39,
+        "protocol_assertions_passed": 9,
+        "protocol_assertions_total": 92,
+        "evidence_class": "hybrid",
+        "native_qualified_cases": 0,
+        "retained_native_source_evidence": false,
+        "report_metrics": "unavailable",
+        "scorer_exit_code": 1,
+        "score_sha256": "a3f3cde204701a0bbaa632974d34967335c8d9f4d29b97e4353d8623ee56f47c",
+        "results_sha256": "e96111bc8f81ed4fc94857af2b1887078a85a3df71d0e82aab25543e698bb74d",
+        "measurements_sha256": "9ee25b231a742a1d9d7ff9307fc8dba44099a4726c33590ea22b670b759080d9"
+      },
+      "csv-frozen": {
+        "protocol_cases_passed": 0,
+        "protocol_cases_total": 39,
+        "protocol_assertions_passed": 4,
+        "protocol_assertions_total": 92,
+        "evidence_class": "hybrid",
+        "native_qualified_cases": 0,
+        "retained_native_source_evidence": false,
+        "report_metrics": "unavailable",
+        "scorer_exit_code": 1,
+        "score_sha256": "a91a6da7fd021565df561dcceef57f33af15be99789bae7de3a599c8521688f1",
+        "results_sha256": "4cc7114fe76d753ce86ef164c70d286d7b25ab1c59a034387510e3e5ea41a64b",
+        "measurements_sha256": "f604e6fe5a5546967ec1740129b7c899412ba0cbf869bcb04b6a1dad3f5586d8"
+      }
+    },
+    "uncede_finding_metrics": {
+      "broken_behavior_detection": {
+        "correct": 6,
+        "total": 6
+      },
+      "positive_match_recall": {
+        "correct": 8,
+        "total": 8
+      },
+      "truthful_unresolved": {
+        "correct": 14,
+        "total": 14
+      },
+      "false_preservation_on_known_broken": 0,
+      "unsupported_matches_on_missing_evidence": 0,
+      "false_changed_labels_on_expected_matches": 0,
+      "unexpected_matched_labels": 0
+    },
+    "disclosures": [
+      "The whole 39-case bundle is hybrid, with 0 of 39 native-qualified cases for every system.",
+      "Information asymmetry applies because only Uncede received the retained native source subset as extra input for its native controls.",
+      "Baselines perform native migration behavior but lack preservation reports, leaving their report metrics unavailable. Unchanged scorer exits 1 when fewer than 39 cases pass. Low baseline protocol totals do not represent measured silent loss or absence of native behavior.",
+      "Metrics are from the frozen development protocol and do not establish unrestricted Notion equivalence, held-out generalization, performance superiority, or comparative market ranking."
+    ]
+  },
+  "retained_native_source_subset": {
+    "capture_sha256": "81caa9e097a5eb5d4cad49bd39daac1c8605b3649d216efedb2d1f88d6878f5a",
+    "contract_sha256": "ceebb5714b6e8c73b82ac8523574715fd43b9ca84f1aad964ce50932f4af5bd9",
+    "source_objects": 34,
+    "source_index": {
+      "path": ".uncede-work/benchmark-runs/completion11-01/uncede/evidence/02722-native-source-input-index.json",
+      "sha256": "84f693e935622385ff5ef6102f1e80bba1f78173e66f5d25ea2ea19a67b95882"
+    },
+    "contract_input_reference_rename": "South renamed",
+    "declared_trace_kinds": [
+      "edits",
+      "reassign",
+      "rename"
+    ],
+    "source_api_access": false,
+    "inference_service_access": false,
+    "destination_closures": [
+      {
+        "pair": "healthy",
+        "cases": [
+          "P02",
+          "P03",
+          "P04"
+        ],
+        "distinct_objects": 225,
+        "bytes": 154956,
+        "edges": 608,
+        "sha256": "cff48a39b9139c9174b65bd24c6cd2748f4c39966a0b99e96b9330fa38304311",
+        "observer_requests": 496,
+        "observer_http_errors": 0,
+        "observer_request_limit": 2000
+      },
+      {
+        "pair": "display-text",
+        "cases": [
+          "M03"
+        ],
+        "distinct_objects": 91,
+        "bytes": 94766,
+        "edges": 372,
+        "sha256": "1525c745cd13da9ade0531ef139f8b0dae52a186872331dd9534448a31d1fa56",
+        "observer_requests": 391,
+        "observer_http_errors": 0,
+        "observer_request_limit": 2000
+      },
+      {
+        "pair": "constant-six",
+        "cases": [
+          "M04"
+        ],
+        "distinct_objects": 225,
+        "bytes": 155441,
+        "edges": 608,
+        "sha256": "bdc34a8f17dd820a6955b5595e6b3cc5924dc52a83b0a00ff836af1a4f1a395f",
+        "observer_requests": 498,
+        "observer_http_errors": 0,
+        "observer_request_limit": 2000
+      },
+      {
+        "pair": "plus-three",
+        "cases": [
+          "M05"
+        ],
+        "distinct_objects": 225,
+        "bytes": 155489,
+        "edges": 608,
+        "sha256": "f2bcdcf317df5146584d7be20a764c7c9d4349729fb571e6e1d36b2c5a6760d6",
+        "observer_requests": 498,
+        "observer_http_errors": 0,
+        "observer_request_limit": 2000
+      }
+    ],
+    "observer_totals": {
+      "requests": 1883,
+      "http_errors": 0,
+      "request_limit_per_pair": 2000,
+      "scope": "Per-pair separate observer requests only. CLI requests are outside observer counters."
+    },
+    "provenance_boundary": "Hashes establish byte identity and CAS closure integrity. They do not authenticate vendor responses or prove unrestricted source behavior."
+  },
+  "operational_controls": {
+    "o01_managed_restart": {
+      "execution_order": "Executed last after native, stale, and clean offline restore controls, before baseline system runs.",
+      "whole_managed_backend_process_restart": true,
+      "old_backend_processes_exited": 29,
+      "old_supervisor_distinct_from_new": true,
+      "old_listener_refused": true,
+      "old_listener_errno": 111,
+      "native_observation_paths_equal": 9,
+      "assertions_passed": 34,
+      "assertions_total": 34,
+      "worker_and_cli_ip_isolated": true,
+      "external_tcp_probe": "1.1.1.1:443",
+      "external_tcp_errno": 101,
+      "server_network_isolation": false,
+      "receipt_sha256": "5604a7dafa05b9fd096027d5e0a164807676aab6da5bc4f89a27bbccac6baf88",
+      "boundary": "Network denial applies to the worker and CLI. The host Grist server and lifecycle controller run outside that namespace. The disposable Grist fixture uses trusted formulas with its Python sandbox disabled, which is not a production isolation claim."
+    },
+    "o02_clean_restore": {
+      "original_project_hidden": true,
+      "old_journal_used": false,
+      "withheld_paths_absent_count": 4,
+      "external_tcp_probe": "1.1.1.1:443",
+      "external_tcp_errno": 101,
+      "lifecycle_receipt_sha256": "2147215a58576f2c79f748a7a00c1289479cb924d8362fe1fb603120f5393833",
+      "egress_receipt_sha256": "8a80390ce640db92d56fcffc427d23382c2623e7fe2f679d7e039120f6d3dfd4",
+      "fresh_native_source_equivalence": "unverified"
+    }
+  },
+  "reviews_and_closure_audit": {
+    "standards_review": {
+      "path": ".uncede-work/completion-11/review/standards-01.md",
+      "sha256": "5baa1d6c50579a678c59e6d7ce12c4cc2494867c1e353b4d6b3a29b757a845b6",
+      "p2_findings": 2
+    },
+    "spec_review": {
+      "path": ".uncede-work/completion-11/review/spec-01.md",
+      "sha256": "ec8cc7300d928ea7635da48f063b30acab3eced6145ad7e79c1130d7e763d370",
+      "p2_findings": 2
+    },
+    "resolution": {
+      "path": ".uncede-work/completion-11/review/resolution-01.md",
+      "sha256": "49e8a016a12baa8585df54d1f84218222db4341225858603ee42c464837f9d7a",
+      "distinct_fixes": 3,
+      "changed_python_files": [
+        "benchmarks/inventory_controls.py",
+        "benchmarks/native_trace_controls.py",
+        "benchmarks/run.py",
+        "benchmarks/test_bundle_controls.py",
+        "benchmarks/test_inventory_controls.py",
+        "benchmarks/test_native_trace_controls.py"
+      ]
+    },
+    "closure_audit": {
+      "path": ".uncede-work/completion-11/cas-retention-02/result.json",
+      "sha256": "841925b1a2dae0c6123ba13104feed95f17cee8de25c462f59a929557b2da1bb",
+      "indexed_files": 770,
+      "reachable_objects": 766,
+      "source_distinct_objects": 34,
+      "missing_edges": 0,
+      "note": "Historical failed cas-retention-01 setup attempt and failed 01 proof artifacts are retained separately and never counted."
+    }
+  },
+  "runtime_cleanup": {
+    "status": "passed",
+    "result": {
+      "path": ".uncede-work/completion-11/cleanup-01/result.json",
+      "sha256": "9ba52311e85a6b9eacce105e94c5d913c9d23ac462736c7681ae05a654eb279f"
+    },
+    "retention": {
+      "path": ".uncede-work/completion-11/cleanup-01/retention.json",
+      "sha256": "87abef10be302c627d599e79d53ba25d911ae257259fda736cc9d42a82dc2b47"
+    },
+    "managed_process_identities_exited": 8,
+    "listener_refused": true,
+    "listener_errno": 111,
+    "managed_route_removed": true,
+    "retained_app_servers": [],
+    "shared_tls_proxy_preserved": true,
+    "persistent_native_state_preserved": true,
+    "total_indexed_files_preserved": 8681,
+    "final_artifact_digests_unchanged": true
+  },
+  "evidence_distribution": "Raw native captures, private work files, runtime state, credentials, and compiled binaries are not committed. Paths and SHA-256 digests identify local evidence. Reproduction requires your own explicitly authorized disposable scope and fresh output directories.",
+  "remaining_limits": [
+    "Only the bounded integer-doubling formula family with signed 32-bit inputs is supported. Null or out-of-domain operands block unless explicitly materialized and stay unresolved for edit-trace obligations.",
+    "Sharing reconstruction, rich page content, and multi-target relation translation remain out of scope.",
+    "Capture is not an atomic workspace snapshot. Missing observations remain unresolved.",
+    "Creation recovery requires its disclosed exclusive-owner premise.",
+    "The 39-case benchmark is a fixed hybrid development protocol, not unrestricted native equivalence, held-out evaluation, or comparative ranking.",
+    "Standalone checker build verifies source and Cargo dependency separation on rustc 1.99.1, not declared MSRV 1.89, hostile isolation, or cross-machine byte reproducibility.",
+    "No new performance trials ran in release11. Prior release10 compare-final-01 numbers remain historical."
+  ]
+}
