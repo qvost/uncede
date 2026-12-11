@@ -1,3 +1,4 @@
+use crate::jobs;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::{
@@ -62,6 +63,13 @@ pub(crate) enum Output<'a> {
         run: &'a Path,
         restoration: &'static str,
         preservation: &'static str,
+    },
+    MigrationJob {
+        job: &'a jobs::Record,
+        state: &'static str,
+        worker_alive: bool,
+        result: &'a Path,
+        error: &'a Path,
     },
 }
 

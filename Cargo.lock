@@ -1281,12 +1281,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "fs2",
+ "libc",
  "serde",
  "serde_json",
  "uncede-artifact",
  "uncede-capture",
  "uncede-check",
  "uncede-migrate",
+ "uuid",
 ]
 
 [[package]]

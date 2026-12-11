@@ -12,8 +12,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+fs2.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 uncede-artifact.workspace = true
 uncede-capture.workspace = true
 uncede-check.workspace = true

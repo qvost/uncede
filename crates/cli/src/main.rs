@@ -1,10 +1,13 @@
+mod jobs;
 mod output;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use output::{Output, emit};
 use std::{
+    ffi::OsString,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -82,6 +85,26 @@ enum Command {
     Migrate {
         #[arg(long)]
         run: PathBuf,
+        /// Return after starting a detached migration and check job.
+        #[arg(long)]
+        background: bool,
+        #[command(flatten)]
+        destination: DestinationArgs,
+    },
+    /// Read the current migration job state for a run.
+    Jobs {
+        #[command(subcommand)]
+        command: JobsCommand,
+    },
+    /// Internal detached worker entry point.
+    #[command(hide = true)]
+    JobWorker {
+        #[arg(long)]
+        run: PathBuf,
+        #[arg(long)]
+        job_id: String,
+        #[arg(long, hide = true)]
+        wait_for_launch: bool,
         #[command(flatten)]
         destination: DestinationArgs,
     },
@@ -115,6 +138,14 @@ enum Command {
         out: PathBuf,
         #[command(flatten)]
         destination: DestinationArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobsCommand {
+    Status {
+        #[arg(long)]
+        run: PathBuf,
     },
 }
 
@@ -344,6 +375,68 @@ fn portable_backup(run: &Path, output: &Path, token_env: &str, pretty: bool) -> 
     Ok(0)
 }
 
+fn migrate_and_check(run: &Path, destination: &DestinationArgs, pretty: bool) -> Result<u8> {
+    let connection =
+        GristConnection::new(&destination.grist_url, credential(&destination.token_env)?)?;
+    uncede_migrate::migrate_candidate(MigrateRequest {
+        run_dir: run,
+        plan: read_reference(&run.join("plan.ref"), "plan")?,
+        connection: &connection,
+        workspace_id: destination.workspace,
+    })?;
+    check_run(run, &destination.token_env, &[], None, pretty)
+}
+
+fn launch_migration_job(run: &Path, destination: &DestinationArgs, pretty: bool) -> Result<u8> {
+    let run = run
+        .canonicalize()
+        .context("resolve migration run directory")?;
+    ensure!(run.is_dir(), "migration run path is not a directory");
+    let token = credential(&destination.token_env)?;
+    GristConnection::new(&destination.grist_url, token)?;
+    let plan = read_reference(&run.join("plan.ref"), "plan")?;
+    let binding = jobs::Binding {
+        plan,
+        destination: destination.grist_url.clone(),
+        workspace: destination.workspace,
+        token_env: destination.token_env.clone(),
+    };
+    let executable = std::env::current_exe().context("resolve Uncede executable")?;
+    let worker_args = vec![
+        OsString::from("job-worker"),
+        OsString::from("--run"),
+        run.as_os_str().to_owned(),
+        OsString::from("--grist-url"),
+        OsString::from(&destination.grist_url),
+        OsString::from("--workspace"),
+        OsString::from(destination.workspace.to_string()),
+        OsString::from("--token-env"),
+        OsString::from(&destination.token_env),
+        OsString::from("--wait-for-launch"),
+    ];
+    let (initial_record, _launch_state) = jobs::launch(&run, binding, &executable, &worker_args)?;
+    let (record, worker_alive) = jobs::status(&run)?.unwrap_or((initial_record, false));
+    let state = match (&record.phase, worker_alive) {
+        (jobs::Phase::Queued, true) => "queued",
+        (jobs::Phase::Running, true) => "running",
+        (jobs::Phase::Completed, _) => "completed",
+        (jobs::Phase::Failed, _) => "failed",
+        (jobs::Phase::Queued | jobs::Phase::Running, false) => "interrupted",
+    };
+    let directory = run.join(".uncede-jobs").join(&record.id);
+    emit(
+        &Output::MigrationJob {
+            job: &record,
+            state,
+            worker_alive,
+            result: &directory.join("result.json"),
+            error: &directory.join("error.log"),
+        },
+        pretty,
+    )?;
+    Ok(0)
+}
+
 fn run(cli: Cli) -> Result<u8> {
     let pretty = cli.pretty;
     match cli.command {
@@ -566,16 +659,74 @@ fn run(cli: Cli) -> Result<u8> {
             )?;
             Ok(if assessment.ready { 0 } else { 3 })
         }
-        Command::Migrate { run, destination } => {
-            let connection =
-                GristConnection::new(&destination.grist_url, credential(&destination.token_env)?)?;
-            uncede_migrate::migrate_candidate(MigrateRequest {
-                run_dir: &run,
-                plan: read_reference(&run.join("plan.ref"), "plan")?,
-                connection: &connection,
-                workspace_id: destination.workspace,
-            })?;
-            check_run(&run, &destination.token_env, &[], None, pretty)
+        Command::Migrate {
+            run,
+            background,
+            destination,
+        } => {
+            if background {
+                launch_migration_job(&run, &destination, pretty)
+            } else {
+                migrate_and_check(&run, &destination, pretty)
+            }
+        }
+        Command::Jobs { command } => match command {
+            JobsCommand::Status { run } => {
+                let run = run
+                    .canonicalize()
+                    .context("resolve migration run directory")?;
+                match jobs::status(&run)? {
+                    Some((record, worker_alive)) => {
+                        let state = match (&record.phase, worker_alive) {
+                            (jobs::Phase::Queued, true) => "queued",
+                            (jobs::Phase::Running, true) => "running",
+                            (jobs::Phase::Completed, _) => "completed",
+                            (jobs::Phase::Failed, _) => "failed",
+                            (jobs::Phase::Queued | jobs::Phase::Running, false) => "interrupted",
+                        };
+                        let directory = run.join(".uncede-jobs").join(&record.id);
+                        emit(
+                            &Output::MigrationJob {
+                                job: &record,
+                                state,
+                                worker_alive,
+                                result: &directory.join("result.json"),
+                                error: &directory.join("error.log"),
+                            },
+                            pretty,
+                        )?;
+                        Ok(if state == "failed" || state == "interrupted" {
+                            1
+                        } else {
+                            0
+                        })
+                    }
+                    None => bail!("no background migration job exists for this run"),
+                }
+            }
+        },
+        Command::JobWorker {
+            run,
+            job_id,
+            wait_for_launch,
+            destination,
+        } => {
+            if wait_for_launch {
+                let mut ready = [0_u8; 1];
+                std::io::stdin()
+                    .read_exact(&mut ready)
+                    .context("migration worker launch handshake interrupted")?;
+            }
+            jobs::worker_start(&run, &job_id)?;
+            let code = match migrate_and_check(&run, &destination, false) {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("uncede: {error:#}");
+                    1
+                }
+            };
+            jobs::worker_finish(&run, &job_id, code)?;
+            Ok(code)
         }
         Command::Check {
             run,
@@ -654,6 +805,37 @@ mod tests {
             Cli::try_parse_from(["uncede", "--pretty", "inspect", "--capture", "capture"])
                 .unwrap()
                 .pretty
+        );
+        assert!(
+            Cli::try_parse_from([
+                "uncede",
+                "migrate",
+                "--run",
+                "run",
+                "--background",
+                "--grist-url",
+                "http://127.0.0.1:8484",
+                "--workspace",
+                "1"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["uncede", "jobs", "status", "--run", "run"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "uncede",
+                "job-worker",
+                "--run",
+                "run",
+                "--job-id",
+                "a17f9538-91fb-4683-8570-e418313f650d",
+                "--grist-url",
+                "http://127.0.0.1:8484",
+                "--workspace",
+                "1",
+                "--wait-for-launch",
+            ])
+            .is_ok()
         );
         assert!(
             Cli::try_parse_from(["uncede", "inspect", "--capture", "capture", "--pretty"])
