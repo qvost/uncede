@@ -1,22 +1,34 @@
 # Uncede
 
-Uncede moves a selected Notion database scope into self-hosted Grist, keeps the original source evidence, and checks declared behavior independently. It is a local-first Rust CLI from Shaligram Labs.
+Uncede is a Rust CLI from Shaligram Labs. It runs locally, moves selected Notion databases into self-hosted Grist, retains the source evidence, and independently checks declared behavior.
 
-The migration runtime uses fixed translation rules and has no LLM dependency. It handles capture, direct translation, a SQLite recovery journal, native Grist backup and restoration, and independent checking.
+The runtime uses fixed translation rules and does not call an LLM. It records migration writes in SQLite and can back up and restore native Grist documents.
 
-## What the bounded route supports
+## Current development
 
-The first route supports plain text titles and rich text, numbers, checkboxes, relations with at most one observed target, and exact integer doubling (`prop("...") * 2`) with signed 32-bit inputs. Formula outputs use Grist's native `Numeric` column type. `null`, missing, or out-of-domain operands in the doubling formula fail the integer-domain check (`Omitted` and blocked when required unless `--materialize-unsupported-formulas` is passed, and `Unresolved` for `EditTrace` obligations). Unsupported properties, multi-target relations, and general formulas remain blocked or explicitly disclosed.
+The current code adds an explicit `v1-reflist-int32-double` behavior profile, bounded native relation-property pagination, and recovery for ordered Grist action bundles. The default assessment profile remains `v0-single-ref-int32-double`. The historical release11 results below apply to the earlier snapshot.
 
-## Current status and historical evidence
+The [10,000-task batching comparison](docs/benchmarks/migration-batching.md) completed five alternating pairs on a native Grist destination. Median import, assessment, migration, and checking time fell from `7,354.2 ms` to `7,125.6 ms`. Timed HTTP requests fell from `123` to `77`. The timing ranges overlap, one pair regressed, and the journal grew. This is a synthetic-source measurement with unresolved native source edit obligations.
 
-`release11` builds over baseline commit `ba7b1703894feee075444059a3f7f5b484922a50`, with verified operational controls, standalone native checking, and full frozen benchmark protocol coverage. All `205` files pinned in `.uncede-work/completion-11/review-snapshot-02.json` stayed unchanged during final builds and benchmark runs, and only documentation changed afterward. Both [release11 verification](docs/verification-release11.md) and its machine record [verification-release11.json](docs/verification-release11.json) cover the current accepted evidence, while [historical release10 verification](docs/verification-release10.md), [verification-release10.json](docs/verification-release10.json), and [historical release09 verification](docs/verification.md) keep earlier records intact. Do not attribute prior `release09` or `release10` results (including `release10` `compare-final-01` timings) to `release11`, or claim general Notion compatibility or comparative rankings.
+On Linux, `migrate --background` starts a detached job and returns its state and result paths. Read progress with `jobs status --run <run directory>`. Returning from the launcher does not mean migration or checking has completed. See the [background job guide](crates/cli/README.md).
 
-- **Workspace checks and standalone checker.** `126` Rust tests, `3` restart-tool Python tests, strict workspace Clippy, and `cargo fmt --check` passed on the frozen Rust snapshot before the six Python-only review fixes. After the review fixes, `120` benchmark Python tests (with an existing disclosed SQLite `ResourceWarning`), `cargo fmt --check`, and `git diff --check` passed. The physical standalone checker `exitcheck` compiled from `18` source files across only `uncede-artifact` and `uncede-check` (`154` dependency packages) on `rustc 1.99.1`, alongside release binaries for `uncede` and `uncede-check` examples `validate_inventory` and `stale_probe`.
-- **Standalone native fixture verification.** Fresh `exitcheck` checked a retained native Customers and Tasks fixture (`checked` verdict, `22` required matched obligations, `candidate_unchanged: true`, `probe_tables_restored: true`, `source_api_access: false`, formula results `[14, -14, 0, -4294967296, 4294967294]`). Its `324` indexed files already include the `225`-object (`154,951`-byte, `608`-edge) destination CAS closure.
-- **Frozen development benchmark (`completion11-01`).** Uncede passed `39 of 39` protocol cases and `92 of 92` assertions, up from the historical `release10` score of `27 of 39` cases and `70 of 92` assertions (`P02`, `P03`, `P04`, `P05`, `G01`, `V02`, `O01`, `A01`, `A02`, `M03`, `M05`, and `M08` now pass the frozen protocol). Finding protocol metrics reached `6 of 6` broken behavior detection, `8 of 8` positive match recall, `14 of 14` truthful unresolved, `0` false preservation, `0` unsupported matches, `0` false changed labels, and `0` unexpected matched labels. All three benchmark systems remain `hybrid` with `0 of 39` native-qualified cases. Uncede alone received a retained native source subset (`34` source CAS objects, `3` declared traces, `"South renamed"`, `0` live Notion requests; `1,883` separate observer requests across four native pairs with `0` HTTP errors); `manual-native` (`0 of 39` cases, `9 of 92` assertions) and `csv-frozen` (`0 of 39` cases, `4 of 92` assertions) perform native migration steps without preservation reports, so their unavailable report metrics are not measured silent loss or proof of absent native behavior.
-- **Operational controls and verified cleanup.** `O01` ran last after native, stale, and clean offline restore controls, proving full managed backend process-group restart (`29` old backend identities exited, old listener refused `errno 111`, new distinct supervisor and listener, `9` equal native paths, `34 of 34` assertions, worker and CLI IP-isolated; host Grist and controller stayed outside that namespace, and the disposable Grist fixture ran trusted formulas with its Python sandbox disabled). `O02` ran clean offline restore hiding the original project and journal with denied external TCP (`errno 101`). Verified lifecycle cleanup (`cleanup-01`) then stopped all `8` managed process identities, confirmed connection refusal (`errno 111`), removed the managed Grist route with zero retained application servers (no fixture server URL remains running), kept the shared TLS proxy live, and left native state plus all `8,681` indexed main and standalone files and final artifact digests unchanged.
-- **No new performance trial.** `release11` ran no new performance comparison; `compare-final-01` remains historical in [release10 verification](docs/verification-release10.md).
+The current source passed `193` Rust tests, `180` benchmark Python tests, `13` tool Python tests, strict workspace Clippy, and formatting checks. These source checks are separate from the native campaign. The Python suite still emits the existing SQLite `ResourceWarning` described in the historical record.
+
+## Verified release11 scope
+
+The verified `release11` route supports plain text titles and rich text, numbers, checkboxes, relations with at most one observed target, and exact integer doubling with signed 32-bit inputs using `prop("...") * 2`. Formula outputs use Grist's native `Numeric` column type. General formulas, multi-target relations, and other unsupported properties remain blocked or explicitly disclosed in that release.
+
+Missing, `null`, or out-of-domain doubling operands fail the integer-domain check. The formula is `Omitted` and blocks migration when required, unless `--materialize-unsupported-formulas` is passed. Materialization retains the captured result without a recalculation claim. The affected `EditTrace` obligations remain `Unresolved`.
+
+## Historical verification
+
+The [release11 verification record](docs/verification-release11.md) and [machine-readable record](docs/verification-release11.json) cover baseline commit `ba7b1703894feee075444059a3f7f5b484922a50` and its frozen `205`-file snapshot. They record `126` Rust tests, `3` restart-tool Python tests, strict workspace Clippy, and formatting checks before six Python-only review fixes. After those fixes, `120` benchmark Python tests, formatting, and diff checks passed. The Python log includes an existing SQLite `ResourceWarning`. These results apply to that snapshot, not subsequent source changes.
+
+Uncede passed `39 of 39` cases and `92 of 92` assertions in the frozen public development benchmark. All three systems remained `hybrid`, with `0 of 39` native-qualified cases. Only Uncede received the retained native source subset. The baselines ran native destination migration steps without preservation reports, so their unavailable report metrics do not measure silent loss or missing native behavior. The results do not establish general Notion compatibility, held-out generalization, or a comparative ranking.
+
+Standalone `exitcheck` returned `checked` with `22` required matched obligations on the retained Customers and Tasks fixture. The operational controls covered a managed backend restart, offline restoration, and cleanup with no retained application servers. The disposable Grist fixture had its Python sandbox disabled, so these runs do not establish production sandbox security. `release11` included no new performance comparison. Earlier timings remain in the [release10 record](docs/verification-release10.md).
+
+The full records retain exact metrics, evidence digests, and limits. Raw captures, local receipts, runtime state, and binaries are not included in a clean clone. See the [documentation index](docs/README.md) for the historical records and reproduction guides.
 
 ## Build and try a synthetic fixture
 
@@ -36,7 +48,11 @@ target/release/uncede assess \
     --destination-row-order source-id
 ```
 
-`capture import` seals a reproducible fixture while keeping its synthetic provenance. `assess` reads that sealed capture and writes a frozen behavior contract and direct migration plan into the run directory. Use the exact same compiled executable for `assess` and `migrate`, because migration plans bind to the exact compiler build. Optional `--reference-rename <TEXT>` binds a literal customer rename input (1 to 256 characters, at most 1024 bytes, no control characters) into `ContractInputs`, and `--destination-row-order <source-id|reverse-source-id>` (default `source-id`) binds deterministic destination row allocation into the `Plan` verified by `load_plan`. Unsupported formulas and `null` or out-of-domain operands in `prop("...") * 2` block migration when required unless you pass `--materialize-unsupported-formulas` to `assess`, which discloses those outputs as frozen values (`Numeric` for `null` or numeric results) with no recalculation claim and keeps edit-trace obligations `Unresolved`.
+`capture import` seals a reproducible fixture and retains its synthetic origin. `assess` reads it and writes a frozen behavior contract and migration plan into the run directory. Use the same compiled executable for `assess` and `migrate`, because plans bind to the exact compiler build.
+
+`--reference-rename <TEXT>` sets the literal customer title for the rename probe. It accepts 1 to 256 characters, at most 1024 bytes, with no control characters. `--destination-row-order <source-id|reverse-source-id>` sets deterministic row allocation in the plan. The default is `source-id`. `load_plan` verifies these choices.
+
+`--materialize-unsupported-formulas` retains unsupported formula results as frozen values. Numeric and `null` results use `Numeric` columns. Materialization makes no recalculation claim and leaves edit-trace obligations `Unresolved`.
 
 Before running `migrate`, set up destination credentials and isolation:
 
@@ -64,9 +80,11 @@ Exit codes follow the outcome:
 
 Both `uncede` and standalone `exitcheck` emit compact single-line JSON terminated by a newline on `stdout` by default. Pass the global `--pretty` flag before or after the subcommand, for example `uncede --pretty inspect --capture captures/demo` or `exitcheck --pretty ...`, to emit indented JSON instead.
 
-- **Key order and whitespace.** Both binaries serialize typed output structures directly rather than sorted JSON map objects, so object keys follow struct field declaration order and default compact output omits extra whitespace. Parse JSON rather than matching raw whitespace or key ordering.
-- **Partial streaming output on failure.** `stdout` is streamed through a 64 KiB buffer without building the full output string in memory. An I/O, flush, or serialization error can leave partial output on `stdout` before writing an error to `stderr` and exiting with code `1`. Check the exit code before parsing `stdout`.
-- **Persisted digests unchanged.** Compact output and `--pretty` affect `stdout` only. Content-addressed objects under `objects/` and `.ref` files keep their existing serialization and SHA-256 digests unchanged.
+Object keys follow struct field order. Parse the JSON instead of relying on key order or whitespace.
+
+The binaries stream `stdout` through a 64 KiB buffer. An I/O, flush, or serialization error can leave partial output, write an error to `stderr`, and exit with code `1`. Check the exit code before parsing.
+
+Compact output and `--pretty` affect `stdout` only. Objects under `objects/` and `.ref` files keep their serialization and SHA-256 digests.
 
 ## Run against a disposable Notion fixture
 
@@ -100,7 +118,11 @@ target/release/uncede check --run runs/native \
     --probe-copy '<disposable Grist document ID>'
 ```
 
-Repeat `--source-trace` for each applicable source trace. Destination-only observations without admitted source traces remain distinct from verified source equivalence. When a relation column uses stored `Text` instead of a native `Ref:` target on a completely corresponding source relation, checking reports `Changed` and, when a matching `--probe-copy` rename admission is supplied, executes a bounded counterexample rename and restore that still cannot yield `Matched`. If the disposable copy mutates externally after session authorization, `evaluate` rejects the stale probe with zero probe writes and marks the finding `Unresolved`. Restoring the copy never counts as a fresh positive evaluation.
+Repeat `--source-trace` for each applicable source trace. Without admitted source traces, destination-only observations cannot establish source equivalence.
+
+If the source relation corresponds completely but the destination stores `Text` instead of a native `Ref:`, checking reports `Changed`. With a matching `--probe-copy` rename grant, it runs a bounded rename, query, and restoration sequence. The finding remains `Changed`.
+
+If another process changes the disposable copy after authorization, `evaluate` rejects the stale probe without probe writes and marks the finding `Unresolved`. Restoring the copy does not count as a new positive evaluation.
 
 ## Back up and restore
 
@@ -118,16 +140,16 @@ The portable backup directory holds `document.grist` and the evidence bound by i
 
 `restore` imports the `.grist` file into a new private document with a fresh journal. It needs only the backup directory and destination Grist access, with neither Notion nor an LLM. A successful import is not a preservation verdict, since later owner edits can legitimately differ from the historical capture.
 
-## Exact current limits
+## Limits of the verified release11 route
 
-- **Narrow schema and formula scope.** The first route translates plain text titles and rich text, numbers, checkboxes, single-target relations, and `prop("...") * 2` on signed 32-bit integers into Grist `Numeric` outputs. `null` or out-of-domain operands fail the integer-domain check (`Omitted` and blocked when required unless explicitly materialized, and `Unresolved` for edit-trace obligations). General Notion formulas, page bodies, rich text formatting, multi-target relations, source sharing, and arbitrary workspaces stay outside this route.
-- **Non-atomic source capture.** Capture uses bounded reads rather than an atomic workspace snapshot. Missing observations and detected drift stay unresolved or blocked.
-- **Conditional creation recovery.** When a create response is lost, recovery can reconcile the original document through its durable alias and bound run marker by checking primary identity, scope, private access, pristine schema and data, and native history. Because aliases and markers are mutable metadata, this relies on exclusive control of the destination. If the primary ID was never received, a copied marker and reassigned alias can make a pristine replacement indistinguishable from the original.
-- **Safe stops on ambiguity.** Missing or conflicting identity evidence stops recovery without another create request. Ambiguous backup imports and older journals without a creation claim also stop.
-- **Size and request bounds.** Portable backups are capped at 512 MiB, and behavior near that limit is unverified. Destination action bundles contain at most 10,000 rows and 1 MiB of serialized JSON. Migration splits larger bundles deterministically and re-checks each serialized request before sending. Oversized individual rows or schemas stop before destination requests, and source pagination does not set destination batch sizes.
-- **Saved finding boundary.** `validate_finding_inventory` (exercised by the `validate_inventory` example) checks 1-to-1 obligation identifier coverage only. Saved labels cannot mint or deserialize an `EvaluatedCandidate` verdict.
+- General Notion formulas, page bodies, rich text formatting, multi-target relations, source sharing, and arbitrary workspaces are outside this release's scope. The supported doubling formula requires signed 32-bit integer inputs. Missing, `null`, or out-of-domain inputs block required formulas unless explicitly materialized, and edit-trace obligations remain `Unresolved`.
+- Capture uses bounded reads without an atomic workspace snapshot. Missing observations and detected drift stay unresolved or blocked.
+- After a lost create response, recovery checks the document's alias, run marker, primary identity, scope, access, pristine schema and data, and native history. This requires exclusive destination control because aliases and markers are mutable. If the primary ID was never received, a copied marker and reassigned alias can make a pristine replacement indistinguishable from the original.
+- Missing or conflicting identity evidence stops recovery without another create request. Ambiguous backup imports and older journals without a creation claim also stop.
+- Portable backups are capped at 512 MiB, and behavior near that limit is unverified. A destination request may contain at most 10,000 rows and 1 MiB of serialized JSON. Migration splits larger row groups deterministically and checks each serialized request before sending it. An oversized row or schema stops migration before a destination request. Source pagination does not set destination request sizes.
+- `validate_finding_inventory`, exercised by the `validate_inventory` example, checks 1-to-1 obligation identifier coverage only. Saved labels cannot create an `EvaluatedCandidate` verdict through deserialization.
 
-## Crates and verification links
+## Crates and documentation
 
 The workspace contains five crates:
 
@@ -139,15 +161,8 @@ The workspace contains five crates:
 
 The checker has no capture or migration dependency and builds from only `crates/artifact` and `crates/check`. See [standalone checker build](tools/README-checker.md).
 
-Focused scripts in `tools/` and `benchmarks/` target explicitly designated disposable resources:
+The [documentation index](docs/README.md) groups architecture proposals, operation guides, benchmarks, and historical verification. The [glossary](GLOSSARY.md) defines domain terms. Scripts in `tools/` and `benchmarks/` require the disposable resources named in their guides.
 
-- [Release11 verification](docs/verification-release11.md) and [verification-release11.json](docs/verification-release11.json) record the accepted `release11` evidence, completed runtime cleanup, and remaining limits.
-- [Historical release10 verification](docs/verification-release10.md) and [verification-release10.json](docs/verification-release10.json) retain the `release10` record and historical `compare-final-01` timings untouched.
-- [Historical release09 verification](docs/verification.md) retains the `release09` baseline evidence untouched.
-- [Native Grist integration](tools/README-native.md) exercises edits, discarded responses, concurrent edits, and portable restoration.
-- [Native source controls](tools/README-source-controls.md) run five paired destination controls (`healthy`, `wrong-reference`, `frozen-formula`, `plus-three-formula`, and `display-text-reference`) against retained Notion traces.
-- [CLI network denial](tools/README-offline.md) tests restoration and editing with no external route in the CLI process tree.
-- [Adversarial benchmarks](benchmarks/README.md) retain fixed denominators, baseline outputs, and raw evidence.
-- [Performance measurements](tools/README-perf.md) cover historical `perf_route.py` recipe comparisons and `perf_compare.py` alternating `before` and `after` build comparisons.
+## License
 
-Design references and domain definitions live in [architecture](docs/architecture.md), [type sketch](docs/type-sketch.md), [rationale](docs/rationale.md), [GLOSSARY.md](GLOSSARY.md), and [architecture review evidence](docs/review-evidence.md). Their proposed interfaces are design sketches rather than the CLI reference.
+Uncede is available under the [MIT license](LICENSE).

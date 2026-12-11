@@ -1,4 +1,6 @@
-# Architecture rationale
+# Architecture proposal rationale
+
+This document records the rationale for the original 2026-12-05 architecture proposal. Its usage and interfaces describe the proposed design. Use the [README](../README.md) for the implemented CLI and the [documentation index](README.md) for later verification records.
 
 ## Problem
 
@@ -8,33 +10,33 @@ An export can omit information. A destination can lack a behavior even when the 
 
 The caller captures selected Notion databases, assesses the capture, then requests migration into a new isolated Grist document. The migration operation invokes the checker and returns findings automatically. An independent evaluator can rerun `exitcheck` without importing the migration implementation. See the [usage and interfaces](type-sketch.md).
 
-## Shape
+## Module boundaries
 
-Use three deep modules. Capture hides source traversal, pagination, provenance, and observation gaps. Migration hides direct Notion-to-Grist translation, identity allocation, formula lowering, staged writes, and recovery. Checking hides contract admission, independent observations, comparison, and evidence grading. A shared artifact format contains data definitions and byte-level validation, without shared semantic evaluation.
+Capture owns source traversal, pagination, provenance, and observation gaps. Migration owns direct Notion-to-Grist translation, identity allocation, formula lowering, staged writes, and recovery. Checking owns contract admission, independent observations, comparison, and evidence grading. The shared artifact format contains data definitions and byte-level validation without semantic evaluation.
 
-The module interfaces expose substantial behavior through a small set of complete operations. Callers do not coordinate parsers, relation patching, journal updates, and report counters. Each invariant has one owner, and external wire formats remain private, following codebase-design's depth and locality principles and architect's boundary-discipline guidance.
+Each module exposes complete operations. Callers do not coordinate parsers, relation patching, journal updates, or report counters. Each invariant has one owner, and wire formats remain private.
 
-## Synthesis decision
+## Selected design
 
-Two independent candidates were read in full. Candidate A centered a bounded intermediate workspace representation. Candidate B centered a direct pair-specific migration program and an evidence sidecar. B is the base because one source and one destination do not yet establish a reusable semantic seam. Retain A's dedicated capture ownership, immutable capture extension, and dependency invalidation.
+The review compared a bounded intermediate workspace representation with a direct pair-specific migration program and separate evidence. It selected the direct route because one source and one destination do not establish which semantics can be shared. The selected design retained dedicated capture ownership, immutable capture extension, and dependency invalidation from the other proposal.
 
-Both candidates agreed on checker independence, explicit uncertainty, and recoverable staging. A separate audit identified native edit access, inherited sharing, and overstated impossibility claims as constraints. Only one model family was available, so both candidates used that family and the lead performed synthesis. A judge from another model family was unavailable. This was independent design exploration, not multi-model agreement.
+Both proposals kept checking independent, reported uncertainty, and included write recovery. A separate audit identified native edit access, inherited sharing, and limits on information-loss claims as constraints. The [review record](review-evidence.md) describes the review process and its limits.
 
 ## Tradeoffs accepted
 
-- Accept pair-specific translation in exchange for keeping vendor semantics local. Multiple routes may eventually justify extracting a verified common fragment.
-- Accept independent semantic decoding in exchange for catching shared-converter mistakes. Common-mode interpretation errors remain possible.
-- Accept a narrow formula family and incomplete sharing reconstruction in exchange for an inspectable first result.
-- Accept immutable captures and reruns in exchange for reproducible findings and explicit staleness.
+- Pair-specific translation keeps vendor semantics local. Multiple implemented routes may later justify a verified common representation.
+- Independent semantic decoding can catch converter mistakes. Both implementations can still make the same interpretation error.
+- A narrow formula family and incomplete sharing reconstruction keep the first implementation small enough to inspect.
+- Immutable captures and reruns make findings reproducible and staleness explicit.
 
 ## Alternatives considered
 
-A public universal workspace representation would expose concepts whose meaning is not yet established across products. A single normalized interpreter for conversion and checking would hide differences from both. A hosted agent coordinating every user migration would introduce an inference dependency where reviewed rules suffice.
+A universal workspace representation would expose concepts whose meaning has not been established across products. A shared normalized interpreter could let the same mistake pass through conversion and checking. A hosted agent for each migration would add an inference dependency to work that fixed rules can perform.
 
-## Open questions and risks
+## Open questions at the proposal review
 
 Can controlled Notion fixtures supply native edit evidence for the proposed formula and relation cases? Can the chosen Grist deployment establish an isolated destination without inherited sharing? Can a native loss witness satisfy its full observation model? The last question affects the research claim, while the first two affect the initial migration scope.
 
-## Next implementation step
+## Proposed first implementation step
 
 Build the duplicate-customer relation migration and independent identity checker against one complete controlled capture, then add one live formula and source-native edit traces.
