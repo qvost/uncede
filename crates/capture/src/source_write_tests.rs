@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use uncede_artifact::{EvidenceRequirement, Obligation, SourceScope};
 
 const PARENT: &str = "00000000-0000-4000-8000-000000000001";
+const CHILD: &str = "50000000-0000-4000-8000-000000000002";
 const CDB: &str = "20000000-0000-4000-8000-000000000001";
 const TDB: &str = "20000000-0000-4000-8000-000000000002";
 const CUSTOMERS: &str = "10000000-0000-4000-8000-000000000001";
@@ -44,6 +45,7 @@ enum Fault {
     WrongQueryIdentity,
     RejectSecondCreate,
     MoveDatabaseAfterPatch,
+    MoveNativeChildAfterPatch,
 }
 
 #[derive(Clone)]
@@ -104,29 +106,49 @@ impl Simulated {
                 json!({"object":"page","id":PARENT,"in_trash":false,"archived":false}),
             ));
         }
-        if method == "GET" && path == format!("/v1/blocks/{PARENT}/children") {
+        if method == "GET"
+            && [
+                format!("/v1/blocks/{PARENT}/children"),
+                format!("/v1/blocks/{CHILD}/children"),
+            ]
+            .contains(&path.to_owned())
+        {
+            let parent = path.split('/').nth(3).unwrap();
             let children = self.children_override.as_ref().unwrap_or(&self.databases);
             let mut blocks: Vec<Value> = children
                 .iter()
                 .filter(|id| {
                     self.children_override.is_some()
-                        || self.containers[*id]["parent"]["page_id"] == PARENT
+                        || self.containers[*id]["parent"]["page_id"] == parent
                 })
                 .map(|id| json!({"object":"block","id":id,"type":"child_database"}))
                 .collect();
-            blocks.extend(self.auxiliary_children.clone());
+            if parent == PARENT {
+                blocks.extend(self.auxiliary_children.clone());
+                if self.pages.contains_key(CHILD) {
+                    blocks.push(json!({"object":"block","id":CHILD,"type":"child_page"}));
+                }
+            }
             return Some((200, list(blocks)));
         }
         if method == "POST" && path == "/v1/databases" {
-            assert_eq!(body["parent"]["page_id"], PARENT);
+            let parent = if self.pages.contains_key(CHILD) {
+                CHILD
+            } else {
+                PARENT
+            };
+            assert_eq!(body["parent"]["page_id"], parent);
             self.creates += 1;
             if self.fault == Fault::RejectSecondCreate && !self.databases.is_empty() {
                 return Some((400, json!({"object":"error","code":"validation_error"})));
             }
-            let (database, source) = if self.databases.is_empty() {
-                (CDB, CUSTOMERS)
-            } else {
-                (TDB, TASKS)
+            let (database, source) = match self.databases.len() {
+                0 => (CDB.to_owned(), CUSTOMERS.to_owned()),
+                1 => (TDB.to_owned(), TASKS.to_owned()),
+                index => (
+                    format!("20000000-0000-4000-8000-{:012}", index + 1),
+                    format!("10000000-0000-4000-8000-{:012}", index + 1),
+                ),
             };
             let mut properties = serde_json::Map::new();
             for (name, value) in body["initial_data_source"]["properties"]
@@ -135,23 +157,24 @@ impl Simulated {
             {
                 let (kind, definition) = value.as_object().unwrap().iter().next().unwrap();
                 let id = match name.as_str() {
-                    "Name" => "title",
-                    "Code" => "code",
-                    "Active" => "active",
-                    "Estimate" => "estM",
-                    "Customer" => "cust",
-                    "Double" => "f%3ArM",
-                    _ => panic!("unexpected schema"),
+                    "Name" => "title".to_owned(),
+                    "Code" => "code".to_owned(),
+                    "Active" => "active".to_owned(),
+                    "Estimate" => "estM".to_owned(),
+                    "Customer" => "cust".to_owned(),
+                    "Double" => "f%3ArM".to_owned(),
+                    _ if self.pages.contains_key(CHILD) => name.to_ascii_lowercase(),
+                    _ => panic!("unexpected legacy schema"),
                 };
                 properties.insert(
                     name.clone(),
                     json!({"id":id,"name":name,"type":kind,kind:definition}),
                 );
             }
-            self.schemas.insert(source.into(),json!({"object":"data_source","id":source,"parent":{"type":"database_id","database_id":database},"properties":properties}));
-            self.databases.push(database.into());
-            let container = json!({"object":"database","id":database,"parent":{"type":"page_id","page_id":PARENT},"data_sources":[{"id":source,"name":"fixture"}]});
-            self.containers.insert(database.into(), container.clone());
+            self.schemas.insert(source.clone(),json!({"object":"data_source","id":source,"parent":{"type":"database_id","database_id":database},"properties":properties}));
+            self.databases.push(database.clone());
+            let container = json!({"object":"database","id":database,"parent":{"type":"page_id","page_id":parent},"data_sources":[{"id":source,"name":"fixture"}]});
+            self.containers.insert(database, container.clone());
             if self.fault == Fault::AmbiguousCreate {
                 return Some((503, json!({"object":"error","code":"service_unavailable"})));
             }
@@ -173,19 +196,31 @@ impl Simulated {
                 .pages
                 .values()
                 .filter(|page| page["parent"]["data_source_id"] == source)
-                .cloned()
+                .map(wire_page)
                 .collect();
             return Some((200, list(rows)));
         }
         if method == "POST" && path == "/v1/pages" {
             self.creates += 1;
+            if body["parent"]["type"] == "page_id" {
+                assert_eq!(body["parent"]["page_id"], PARENT);
+                assert!(!self.pages.contains_key(CHILD));
+                let page = json!({"object":"page","id":CHILD,"parent":body["parent"],"properties":body["properties"],"last_edited_time":self.marker(),"in_trash":false});
+                self.pages.insert(CHILD.into(), page.clone());
+                if self.fault == Fault::AmbiguousCreate {
+                    return Some((503, json!({"object":"error","code":"service_unavailable"})));
+                }
+                return Some((200, page));
+            }
             let source = body["parent"]["data_source_id"].as_str().unwrap();
-            let id = if source == TASKS {
-                T1
+            let id = if self.pages.contains_key(CHILD) {
+                format!("60000000-0000-4000-8000-{:012}", self.creates)
+            } else if source == TASKS {
+                T1.into()
             } else if self.pages.contains_key(C1) {
-                C2
+                C2.into()
             } else {
-                C1
+                C1.into()
             };
             let mut properties = serde_json::Map::new();
             for (name, schema) in self.schemas[source]["properties"].as_object().unwrap() {
@@ -199,7 +234,7 @@ impl Simulated {
             }
             let marker = self.marker();
             let page = json!({"object":"page","id":id,"parent":{"type":"data_source_id","data_source_id":source},"last_edited_time":marker,"properties":properties,"in_trash":false,"archived":false});
-            self.pages.insert(id.into(), page.clone());
+            self.pages.insert(id, page.clone());
             return Some((200, page));
         }
         if path.starts_with("/v1/pages/") {
@@ -246,7 +281,10 @@ impl Simulated {
                     self.containers.get_mut(TDB).unwrap()["parent"]["page_id"] =
                         json!(PARENT.replace("0001", "0099"));
                 }
-                return Some((200, self.pages[id].clone()));
+                if self.fault == Fault::MoveNativeChildAfterPatch {
+                    self.pages.get_mut(CHILD).unwrap()["parent"]["page_id"] = json!(C1);
+                }
+                return Some((200, wire_page(&self.pages[id])));
             }
             if method == "GET" && parts.len() == 4 {
                 if self.drift_pending {
@@ -254,7 +292,7 @@ impl Simulated {
                     let marker = self.marker();
                     self.pages.get_mut(id).unwrap()["last_edited_time"] = json!(marker);
                 }
-                return Some((200, self.pages[id].clone()));
+                return Some((200, wire_page(&self.pages[id])));
             }
             if method == "GET" && parts.get(4) == Some(&"properties") {
                 let property = parts[5];
@@ -270,6 +308,32 @@ impl Simulated {
                 } else {
                     property
                 };
+                if kind == "relation"
+                    && path_query(&self.requests.last().unwrap().path)
+                        .get("page_size")
+                        .map(String::as_str)
+                        == Some("25")
+                {
+                    let query = path_query(&self.requests.last().unwrap().path);
+                    let offset = match query.get("start_cursor").map(String::as_str) {
+                        None => 0,
+                        Some("fixture-private-continuation") => 25,
+                        _ => return Some((400, json!({"object":"error"}))),
+                    };
+                    let values = value[kind].as_array().unwrap();
+                    let more = values.len() > offset + 25;
+                    let items: Vec<_> = values.iter().skip(offset).take(25)
+                        .map(|item| json!({"object":"property_item","id":returned_id,"type":kind,kind:item})).collect();
+                    let mut response = list(items);
+                    response["has_more"] = json!(more);
+                    response["next_cursor"] = if more {
+                        json!("fixture-private-continuation")
+                    } else {
+                        Value::Null
+                    };
+                    response["property_item"] = json!({"next_url":null});
+                    return Some((200, response));
+                }
                 return Some((
                     200,
                     if matches!(kind, "title" | "rich_text" | "relation") {
@@ -298,6 +362,30 @@ fn page_property(schema: &Value, mut value: Value) -> Value {
         result["has_more"] = json!(false);
     }
     result
+}
+
+fn path_query(path: &str) -> BTreeMap<String, String> {
+    url::form_urlencoded::parse(
+        path.split_once('?')
+            .map(|(_, query)| query)
+            .unwrap_or("")
+            .as_bytes(),
+    )
+    .into_owned()
+    .collect()
+}
+
+fn wire_page(page: &Value) -> Value {
+    let mut page = page.clone();
+    for property in page["properties"].as_object_mut().unwrap().values_mut() {
+        if property["type"] == "relation" {
+            let values = property["relation"].as_array_mut().unwrap();
+            let more = values.len() > 25;
+            values.truncate(25);
+            property["has_more"] = json!(more);
+        }
+    }
+    page
 }
 
 fn list(results: Vec<Value>) -> Value {
@@ -411,6 +499,157 @@ fn bounds() -> CaptureBounds {
     }
 }
 
+fn many_reference_model(server: &Server, root: &Path) -> CapturedFixture {
+    let fixture = setup(server, &root.join("setup"));
+    {
+        let mut state = server.state.lock().unwrap();
+        for index in 3..=27 {
+            let id = format!("30000000-0000-4000-8000-{index:012}");
+            let mut page = state.pages[C1].clone();
+            page["id"] = json!(id);
+            page["properties"]["Code"]["rich_text"][0]["plain_text"] =
+                json!(format!("person-{index}"));
+            page["properties"]["Code"]["rich_text"][0]["text"]["content"] =
+                json!(format!("person-{index}"));
+            state.pages.insert(id, page);
+        }
+        state.pages.get_mut(T1).unwrap()["properties"]["Customer"]["relation"] = json!(
+            (1..=26)
+                .map(|index| json!({"id":format!("30000000-0000-4000-8000-{index:012}")}))
+                .collect::<Vec<_>>()
+        );
+    }
+    let capture = captured(server, &fixture, &root.join("capture"));
+    let mut model =
+        CapturedFixture::read_with_profile(&capture, BehaviorProfile::RefListV1).unwrap();
+    // Lower-level protocol test only. Public grants separately require every created page.
+    model.fixture = Some(FixtureAuthority::Legacy(fixture));
+    model
+}
+
+#[test]
+fn paginated_relation_write_and_restoration_preserve_all_targets_without_cursor_bytes() {
+    let root = Temp::new();
+    let server = Server::new(Fault::None);
+    let model = many_reference_model(&server, &root.0);
+    assert_eq!(
+        model.complete_relations[&(T1.into(), "cust".into())]["relation"]
+            .as_array()
+            .unwrap()
+            .len(),
+        26
+    );
+    let directory = root.0.join("trace");
+    let journal = SourceJournal::open(&directory).unwrap();
+    let store = ObjectStore::new(&directory);
+    let connection = server.connection();
+    let mut http = WriteTransport::new(
+        &connection,
+        bounds(),
+        store.clone(),
+        &EvidenceOrigin::Synthetic,
+    )
+    .unwrap();
+    let mut active = ActiveTrace {
+        obligation: "membership".into(),
+        pending_patch: false,
+        originals: BTreeMap::new(),
+        expected: model.pages.clone(),
+        relations: model.relations(),
+    };
+    let before =
+        server.state.lock().unwrap().pages[T1]["properties"]["Customer"]["relation"].clone();
+    let changed = json!({"relation":before.as_array().unwrap()[..25].to_vec()});
+    let receipts = patch(
+        &model,
+        &mut http,
+        &journal,
+        &mut active,
+        &task(),
+        "cust",
+        changed,
+    )
+    .unwrap();
+    assert_eq!(receipts.len(), 2);
+    restore_trace(&model, &mut http, &journal, &mut active).unwrap();
+    assert_eq!(
+        server.state.lock().unwrap().pages[T1]["properties"]["Customer"]["relation"],
+        before
+    );
+    assert!(!active.pending_patch);
+    let receipts =
+        crate::source_property::query(&mut http, &journal, &task(), "cust", true).unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(
+        receipts[0]
+            .enumeration
+            .as_ref()
+            .unwrap()
+            .next_receipt
+            .as_deref(),
+        Some(receipts[1].id.as_str())
+    );
+    assert!(receipts[1].request.query["start_cursor"][0].starts_with("sha256:"));
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.path.contains("start_cursor=fixture-private-continuation"))
+    );
+    for entry in std::fs::read_dir(directory.join("objects")).unwrap() {
+        let raw = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(
+            !raw.windows(b"fixture-private-continuation".len())
+                .any(|w| w == b"fixture-private-continuation")
+        );
+    }
+}
+
+#[test]
+fn complete_relation_guard_rejects_hidden_twenty_sixth_target_drift_before_patch() {
+    let root = Temp::new();
+    let server = Server::new(Fault::None);
+    let model = many_reference_model(&server, &root.0);
+    let directory = root.0.join("trace");
+    let journal = SourceJournal::open(&directory).unwrap();
+    let connection = server.connection();
+    let mut http = WriteTransport::new(
+        &connection,
+        bounds(),
+        ObjectStore::new(&directory),
+        &EvidenceOrigin::Synthetic,
+    )
+    .unwrap();
+    let mut active = ActiveTrace {
+        obligation: "membership".into(),
+        pending_patch: false,
+        originals: BTreeMap::new(),
+        expected: model.pages.clone(),
+        relations: model.relations(),
+    };
+    server.state.lock().unwrap().pages.get_mut(T1).unwrap()["properties"]["Customer"]["relation"]
+        [25]["id"] = json!("30000000-0000-4000-8000-000000000027");
+    let error = patch(
+        &model,
+        &mut http,
+        &journal,
+        &mut active,
+        &task(),
+        "cust",
+        json!({"relation":[]}),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("complete relation changed"),
+        "{error:#}"
+    );
+    assert_eq!(server.state.lock().unwrap().patches, 0);
+    assert!(!active.pending_patch);
+}
+
 fn setup(server: &Server, output: &Path) -> ProvisionedFixture {
     provision(
         ProvisionFixtureRequest {
@@ -463,6 +702,7 @@ fn contract(capture: &SealedCapture) -> BehaviorContract {
     BehaviorContract {
         format_version: FORMAT_VERSION,
         capture: capture.root.clone(),
+        behavior_profile: Default::default(),
         inventory: vec![],
         inputs: Default::default(),
         obligations: vec![
@@ -1157,3 +1397,6 @@ fn meaningful_nested_or_unknown_parent_paragraphs_block_before_creates() {
         assert!(state.requests.iter().all(|request| request.method == "GET"));
     }
 }
+
+#[path = "native_fixture_tests.rs"]
+mod native_fixture_tests;

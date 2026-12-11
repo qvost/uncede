@@ -337,7 +337,7 @@ pub(crate) fn verify_fixture_ancestry(
     Ok(())
 }
 
-fn verify_ancestry(
+pub(crate) fn verify_ancestry(
     parent: &str,
     bindings: &BTreeMap<String, Option<String>>,
     journal: &SourceJournal,

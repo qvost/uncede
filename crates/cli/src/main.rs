@@ -9,8 +9,8 @@ use std::{
     process::ExitCode,
 };
 use uncede_artifact::{
-    BehaviorContract, CandidateManifest, ContractInputs, Digest, ObjectStore, SourceScope,
-    SourceTraceEvidence, read_reference, write_reference,
+    BehaviorContract, BehaviorProfile, CandidateManifest, ContractInputs, Digest, ObjectStore,
+    SourceScope, SourceTraceEvidence, read_reference, write_reference,
 };
 use uncede_capture::{
     CaptureBounds, DisposableSourceSession, NotionCaptureRequest, NotionConnection,
@@ -65,6 +65,9 @@ enum Command {
         capture: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Explicit supported behavior. Omitted keeps the legacy single-reference profile.
+        #[arg(long, default_value = "v0-single-ref-int32-double")]
+        behavior_profile: BehaviorProfile,
         /// Disclose unsupported formulas as frozen values. Never certifies edit behavior.
         #[arg(long)]
         materialize_unsupported_formulas: bool,
@@ -126,6 +129,9 @@ enum CaptureCommand {
         fixture: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+        /// Bounded property page size. Smaller pages exercise native continuation chains.
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=100))]
+        property_page_size: u32,
         #[arg(long, default_value = "NOTION_TOKEN")]
         token_env: String,
     },
@@ -146,6 +152,19 @@ enum NotionCommand {
         #[arg(long)]
         out: PathBuf,
         /// Assert exclusive authority to create disposable fake data under this page.
+        #[arg(long)]
+        exclusive_disposable: bool,
+        #[arg(long, default_value = "NOTION_TOKEN")]
+        token_env: String,
+    },
+    /// Create an isolated task-owned child and one fixed development-native schema.
+    SetupNative {
+        #[arg(long)]
+        parent_page: String,
+        #[arg(long)]
+        schema: uncede_capture::NativeFixtureSchema,
+        #[arg(long)]
+        out: PathBuf,
         #[arg(long)]
         exclusive_disposable: bool,
         #[arg(long, default_value = "NOTION_TOKEN")]
@@ -226,11 +245,12 @@ fn check_run(
         .collect::<Result<Vec<_>>>()?;
     let probe = probe_copy
         .map(|copy| {
-            DisposableDestinationSession::authorize_copy(
+            DisposableDestinationSession::authorize_copy_with_profile(
                 &store,
                 connection.clone(),
                 &candidate,
                 copy,
+                contract.behavior_profile,
             )
         })
         .transpose()?;
@@ -333,23 +353,39 @@ fn run(cli: Cli) -> Result<u8> {
                     scope,
                     fixture,
                     out,
+                    property_page_size,
                     token_env,
                 } => {
-                    let scope: SourceScope = match (scope, fixture) {
-                        (Some(path), None) => {
-                            serde_json::from_slice(&fs::read(path).context("read source scope")?)?
+                    let (scope, profile): (SourceScope, BehaviorProfile) = match (scope, fixture) {
+                        (Some(path), None) => (
+                            serde_json::from_slice(&fs::read(path).context("read source scope")?)?,
+                            BehaviorProfile::LegacyV0,
+                        ),
+                        (None, Some(path)) => {
+                            if path.join("native-fixture.ref").exists() {
+                                let fixture = uncede_capture::load_native_fixture(path)?;
+                                (fixture.scope, fixture.behavior_profile)
+                            } else {
+                                (
+                                    uncede_capture::load_provisioned_fixture(path)?.scope,
+                                    BehaviorProfile::LegacyV0,
+                                )
+                            }
                         }
-                        (None, Some(path)) => uncede_capture::load_provisioned_fixture(path)?.scope,
                         _ => bail!("select exactly one scope file or completed Notion fixture"),
                     };
                     let connection = NotionConnection::new(credential(&token_env)?)?;
-                    uncede_capture::capture_notion(
+                    uncede_capture::capture_notion_with_profile(
                         NotionCaptureRequest {
                             scope,
                             output: out,
-                            bounds: CaptureBounds::default(),
+                            bounds: CaptureBounds {
+                                property_page_size,
+                                ..CaptureBounds::default()
+                            },
                         },
                         &connection,
+                        profile,
                     )?
                 }
                 CaptureCommand::Import { manifest, out } => {
@@ -370,6 +406,34 @@ fn run(cli: Cli) -> Result<u8> {
             Ok(0)
         }
         Command::Notion { command } => match command {
+            NotionCommand::SetupNative {
+                parent_page,
+                schema,
+                out,
+                exclusive_disposable,
+                token_env,
+            } => {
+                let grant = ParentPageGrant::authorize(&parent_page, exclusive_disposable)?;
+                let connection = NotionConnection::new(credential(&token_env)?)?;
+                let fixture = uncede_capture::provision_native_fixture(
+                    ProvisionFixtureRequest {
+                        grant,
+                        output: out.clone(),
+                        bounds: CaptureBounds::default(),
+                    },
+                    schema,
+                    &connection,
+                )?;
+                emit(
+                    &Output::NotionNativeSetup {
+                        fixture: &fixture,
+                        directory: &out,
+                        preservation: "not evaluated",
+                    },
+                    pretty,
+                )?;
+                Ok(0)
+            }
             NotionCommand::Setup {
                 parent_page,
                 out,
@@ -407,10 +471,11 @@ fn run(cli: Cli) -> Result<u8> {
                 let store = ObjectStore::new(&run);
                 let digest = read_reference(&run.join("contract.ref"), "contract")?;
                 let contract: BehaviorContract = store.read_json(&digest)?;
-                let frozen = uncede_check::freeze_with_inputs(
+                let frozen = uncede_check::freeze_with_profile(
                     &sealed.store,
                     &sealed.root,
                     &contract.inputs,
+                    contract.behavior_profile,
                 )?;
                 ensure!(
                     serde_json::to_vec(&contract)? == serde_json::to_vec(&frozen)?,
@@ -465,15 +530,17 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Assess {
             capture,
             out,
+            behavior_profile,
             materialize_unsupported_formulas,
             reference_rename,
             destination_row_order,
         } => {
             let sealed = open_capture(&capture)?;
-            let contract = uncede_check::freeze_with_inputs(
+            let contract = uncede_check::freeze_with_profile(
                 &sealed.store,
                 &sealed.root,
                 &ContractInputs { reference_rename },
+                behavior_profile,
             )?;
             let contract_ref = Digest::of(&serde_json::to_vec(&contract)?);
             let assessment = uncede_migrate::assess_frozen_with_allocation(

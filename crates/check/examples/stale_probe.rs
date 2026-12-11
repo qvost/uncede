@@ -180,11 +180,12 @@ fn run(args: Args) -> Result<()> {
         std::env::var("GRIST_API_KEY").context("runtime destination credential is missing")?;
     let connection =
         GristReadConnection::new(&candidate.destination.base_url, Some(token.clone()))?;
-    let positive_session = DisposableDestinationSession::authorize_copy(
+    let positive_session = DisposableDestinationSession::authorize_copy_with_profile(
         &store,
         connection.clone(),
         &candidate,
         &args.probe_copy,
+        contract.behavior_profile,
     )?;
     let positive = evaluate(EvaluateRequest {
         store: &store,
@@ -238,11 +239,12 @@ fn run(args: Args) -> Result<()> {
         "positive probe did not execute and restore the real sequence"
     );
     let positive_ref = positive.persist(&store)?;
-    let stale_session = DisposableDestinationSession::authorize_copy(
+    let stale_session = DisposableDestinationSession::authorize_copy_with_profile(
         &store,
         connection.clone(),
         &candidate,
         &args.probe_copy,
+        contract.behavior_profile,
     )?;
     let native = Native {
         base: Url::parse(&candidate.destination.base_url)?,
@@ -330,12 +332,14 @@ fn run(args: Args) -> Result<()> {
         restored["tables"] == before["tables"],
         "stale control did not restore actual data and schema"
     );
-    let _restored_owner_restricted_copy = DisposableDestinationSession::authorize_copy(
-        &store,
-        connection,
-        &candidate,
-        &args.probe_copy,
-    )?;
+    let _restored_owner_restricted_copy =
+        DisposableDestinationSession::authorize_copy_with_profile(
+            &store,
+            connection,
+            &candidate,
+            &args.probe_copy,
+            contract.behavior_profile,
+        )?;
     let (stale, mutated, after_stale) = outcome?;
     let state_binding = store.put_json(&json!({"kind":"stale_probe_state_binding", "candidate":candidate_ref,
         "disposable_document":args.probe_copy,"formula_obligation":trace.obligation,"source_trace":args.source_trace[trace_index],

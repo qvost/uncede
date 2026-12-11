@@ -162,6 +162,7 @@ impl Evidence {
         let contract = BehaviorContract {
             format_version: FORMAT_VERSION,
             capture: capture.clone(),
+            behavior_profile: Default::default(),
             inputs: Default::default(),
             inventory: vec![],
             obligations: vec![Obligation {

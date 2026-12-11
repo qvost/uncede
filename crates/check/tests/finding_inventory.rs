@@ -5,6 +5,7 @@ fn contract() -> BehaviorContract {
     BehaviorContract {
         format_version: 1,
         capture: Digest::of(b"inventory-test"),
+        behavior_profile: Default::default(),
         obligations: [true, false]
             .into_iter()
             .enumerate()

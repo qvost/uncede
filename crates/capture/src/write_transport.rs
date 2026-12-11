@@ -12,17 +12,17 @@ use std::{
     time::{Duration, Instant},
 };
 use uncede_artifact::{
-    EvidenceOrigin, ObjectStore, ObservationKind, ObservationReceipt, RequestReceipt,
-    ResponseReceipt, now_ms,
+    BehaviorProfile, EvidenceOrigin, ObjectStore, ObservationKind, ObservationReceipt,
+    RequestReceipt, ResponseReceipt, now_ms,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct ApiReceipt {
-    pub(crate) id: String,
-    pub(crate) observed_ms: u64,
-    pub(crate) request: RequestReceipt,
-    pub(crate) response: ResponseReceipt,
-    pub(crate) transformations: Vec<String>,
+pub struct ApiReceipt {
+    pub id: String,
+    pub observed_ms: u64,
+    pub request: RequestReceipt,
+    pub response: ResponseReceipt,
+    pub transformations: Vec<String>,
 }
 
 impl ApiReceipt {
@@ -45,6 +45,8 @@ impl ApiReceipt {
 pub(crate) struct Reply {
     pub(crate) receipt: ApiReceipt,
     pub(crate) body: Value,
+    // Runtime continuation only. Never serialized, logged, or stored in the journal.
+    pub(crate) next_cursor: Option<String>,
 }
 
 pub(crate) struct WriteTransport<'a> {
@@ -55,10 +57,20 @@ pub(crate) struct WriteTransport<'a> {
     requests: usize,
     bytes: usize,
     last_request: Option<Instant>,
+    v1_cursor_metadata: bool,
     pub(crate) store: ObjectStore,
 }
 
 impl<'a> WriteTransport<'a> {
+    pub(crate) fn with_profile(mut self, profile: BehaviorProfile) -> Self {
+        self.v1_cursor_metadata = !profile.is_legacy();
+        self
+    }
+
+    pub(crate) fn bounds(&self) -> &CaptureBounds {
+        &self.bounds
+    }
+
     pub(crate) fn validate_body(&self, body: &Value) -> Result<()> {
         ensure!(
             !contains_secret(&Some(body.clone()), self.connection.runtime_token()),
@@ -103,6 +115,7 @@ impl<'a> WriteTransport<'a> {
             requests: 0,
             bytes: 0,
             last_request: None,
+            v1_cursor_metadata: false,
             store,
         })
     }
@@ -115,6 +128,62 @@ impl<'a> WriteTransport<'a> {
         path: &str,
         query: BTreeMap<String, Vec<String>>,
         body: Option<Value>,
+    ) -> Result<Reply> {
+        self.request_inner(journal, tag, method, path, query, body, false)
+    }
+
+    pub(crate) fn paginated_get(
+        &mut self,
+        journal: &SourceJournal,
+        tag: &str,
+        path: &str,
+        query: BTreeMap<String, Vec<String>>,
+    ) -> Result<Reply> {
+        self.request_inner(journal, tag, "GET", path, query, None, true)
+    }
+
+    pub(crate) fn row_page(
+        &mut self,
+        journal: &SourceJournal,
+        source: &str,
+        properties: &[String],
+        page_size: usize,
+        cursor: Option<&str>,
+    ) -> Result<Reply> {
+        ensure!(
+            crate::uuid_id(source)? == source && (1..=100).contains(&page_size),
+            "invalid source inventory request identity or page size"
+        );
+        let mut body =
+            json!({"page_size":page_size,"result_type":"page","archive_status":"active"});
+        if let Some(cursor) = cursor {
+            ensure!(
+                !cursor.is_empty() && cursor.len() <= 4096,
+                "source inventory continuation exceeds its declared bound"
+            );
+            body["start_cursor"] = json!(cursor);
+        }
+        self.request_inner(
+            journal,
+            "row-preflight",
+            "POST",
+            &format!("/v1/data_sources/{source}/query"),
+            BTreeMap::from([("filter_properties".into(), properties.to_vec())]),
+            Some(body),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_inner(
+        &mut self,
+        journal: &SourceJournal,
+        tag: &str,
+        method: &str,
+        path: &str,
+        query: BTreeMap<String, Vec<String>>,
+        body: Option<Value>,
+        pagination: bool,
     ) -> Result<Reply> {
         ensure!(
             matches!(method, "GET" | "POST" | "PATCH"),
@@ -141,10 +210,17 @@ impl<'a> WriteTransport<'a> {
         let mut encoded = Vec::new();
         for (key, values) in &query {
             ensure!(
-                matches!(key.as_str(), "filter_properties" | "page_size"),
+                matches!(key.as_str(), "filter_properties" | "page_size")
+                    || (pagination && method == "GET" && key == "start_cursor"),
                 "source writes do not accept continuation URLs or cursors"
             );
             for value in values {
+                if key == "start_cursor" {
+                    ensure!(
+                        !value.is_empty() && value.len() <= 4096 && values.len() == 1,
+                        "source continuation cursor exceeds its declared bound"
+                    );
+                }
                 ensure!(
                     !value.contains(self.connection.runtime_token()),
                     "source query overlaps runtime credentials"
@@ -208,9 +284,16 @@ impl<'a> WriteTransport<'a> {
             }
             let mut transformations = vec!["Response JSON re-encoded with named transport redactions; original byte equality is not claimed".into()];
             let mut headers = BTreeMap::new();
+            let mut runtime_retry_after = None;
             let (status, mut value) = match request.send() {
                 Ok(mut response) => {
                     let status = response.status().as_u16();
+                    // Retained metadata must not control the actual retry delay.
+                    runtime_retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok());
                     for (key, value) in response.headers() {
                         if safe_response_header(key.as_str())
                             && let Ok(text) = value.to_str()
@@ -253,11 +336,77 @@ impl<'a> WriteTransport<'a> {
                     (599, json!({"uncede_source_error":"transport_interrupted"}))
                 }
             };
+            let next_cursor = if pagination {
+                value
+                    .get("next_cursor")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            if pagination && (method == "POST" || self.v1_cursor_metadata) {
+                let cursors = body
+                    .as_ref()
+                    .and_then(|b| b.get("start_cursor"))
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .chain(
+                        query
+                            .get("start_cursor")
+                            .into_iter()
+                            .flatten()
+                            .map(String::as_str),
+                    )
+                    .chain(next_cursor.as_deref());
+                for cursor in cursors.filter(|c| !c.is_empty()) {
+                    if value.get("object").and_then(Value::as_str) == Some("error")
+                        && let Some(message) = value.get_mut("message")
+                        && let Some(text) = message.as_str().filter(|m| m.contains(cursor))
+                    {
+                        *message = json!(text.replace(cursor, REDACTED));
+                        transformations.push(
+                            if method == "POST" {
+                                "Redacted row continuation metadata from an error message"
+                            } else {
+                                "Redacted continuation metadata from an error message"
+                            }
+                            .into(),
+                        );
+                    }
+                    for text in headers.values_mut().filter(|h| h.contains(cursor)) {
+                        *text = text.replace(cursor, REDACTED);
+                        transformations.push(
+                            if method == "POST" {
+                                "Redacted row continuation metadata from a response header"
+                            } else {
+                                "Redacted continuation metadata from a response header"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
             redact(
                 &mut value,
                 Some(self.connection.runtime_token()),
                 &mut transformations,
             );
+            let mut retained_query = query.clone();
+            if pagination {
+                if let Some(cursor) = &next_cursor {
+                    value["next_cursor"] = json!(format!(
+                        "sha256:{}",
+                        uncede_artifact::Digest::of(cursor.as_bytes())
+                    ));
+                }
+                if let Some(cursors) = retained_query.get_mut("start_cursor") {
+                    for cursor in cursors {
+                        *cursor =
+                            format!("sha256:{}", uncede_artifact::Digest::of(cursor.as_bytes()));
+                    }
+                }
+                transformations.push("Opaque pagination cursors replaced by sha256 commitments; continuation bytes are not retained".into());
+            }
             let digest = self.store.put_json(&value)?;
             let mut retained_body = body.clone();
             if let Some(body) = &mut retained_body {
@@ -267,6 +416,20 @@ impl<'a> WriteTransport<'a> {
                     &mut transformations,
                 );
             }
+            if pagination
+                && method == "POST"
+                && let Some(cursor) = body
+                    .as_ref()
+                    .and_then(|b| b.get("start_cursor"))
+                    .and_then(Value::as_str)
+            {
+                retained_body
+                    .as_mut()
+                    .expect("original inventory body present")["start_cursor"] = json!(format!(
+                    "sha256:{}",
+                    uncede_artifact::Digest::of(cursor.as_bytes())
+                ));
+            }
             let receipt = ApiReceipt {
                 id: format!("source-http-{}-{}", now_ms(), journal.count()?),
                 observed_ms: now_ms(),
@@ -274,7 +437,7 @@ impl<'a> WriteTransport<'a> {
                     method: method.into(),
                     path: path.into(),
                     headers: BTreeMap::from([("Notion-Version".into(), NOTION_API_VERSION.into())]),
-                    query: query.clone(),
+                    query: retained_query,
                     body: retained_body,
                 },
                 response: ResponseReceipt {
@@ -296,10 +459,12 @@ impl<'a> WriteTransport<'a> {
                 .and_then(Value::as_str)
                 == Some("public_api_request_blocked");
             if retryable && !blocked && attempt + 1 < self.bounds.max_attempts {
-                let seconds = headers
-                    .get("retry-after")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(1u64 << attempt.min(8));
+                let seconds = if self.v1_cursor_metadata {
+                    runtime_retry_after
+                } else {
+                    headers.get("retry-after").and_then(|v| v.parse().ok())
+                }
+                .unwrap_or(1u64 << attempt.min(8));
                 let delay = Duration::from_secs(seconds);
                 ensure!(
                     delay
@@ -317,6 +482,7 @@ impl<'a> WriteTransport<'a> {
             return Ok(Reply {
                 receipt,
                 body: value,
+                next_cursor,
             });
         }
         anyhow::bail!("source request attempts exhausted")

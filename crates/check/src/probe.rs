@@ -24,6 +24,7 @@ pub struct DisposableDestinationSession {
     original: DestinationIdentity,
     copy: DestinationIdentity,
     initial_fingerprint: Digest,
+    profile: BehaviorProfile,
 }
 
 impl DisposableDestinationSession {
@@ -35,12 +36,28 @@ impl DisposableDestinationSession {
         candidate: &CandidateManifest,
         copy_document_id: &str,
     ) -> Result<Self> {
+        Self::authorize_copy_with_profile(
+            store,
+            connection,
+            candidate,
+            copy_document_id,
+            BehaviorProfile::LegacyV0,
+        )
+    }
+
+    pub fn authorize_copy_with_profile(
+        store: &ObjectStore,
+        connection: GristReadConnection,
+        candidate: &CandidateManifest,
+        copy_document_id: &str,
+        profile: BehaviorProfile,
+    ) -> Result<Self> {
         ensure!(
             !copy_document_id.is_empty() && copy_document_id != candidate.destination.document_id,
             "probe destination must be a different explicit disposable document"
         );
         connection.validate_destination(&candidate.destination)?;
-        let original = connection.observe(store, candidate)?;
+        let original = connection.observe_with_profile(store, candidate, profile)?;
         ensure!(
             original.consistent(),
             "candidate state or access is unstable"
@@ -52,7 +69,7 @@ impl DisposableDestinationSession {
         let initial_fingerprint = original.fingerprint()?;
         let mut copy_candidate = candidate.clone();
         copy_candidate.destination.document_id = copy_document_id.into();
-        let observed_copy = connection.observe(store, &copy_candidate)?;
+        let observed_copy = connection.observe_with_profile(store, &copy_candidate, profile)?;
         ensure!(
             observed_copy.consistent(),
             "disposable copy state or access is unstable"
@@ -70,6 +87,7 @@ impl DisposableDestinationSession {
             original: candidate.destination.clone(),
             copy: copy_candidate.destination,
             initial_fingerprint,
+            profile,
         })
     }
 
@@ -126,10 +144,13 @@ impl DisposableDestinationSession {
         };
         ensure!(
             candidate.destination.base_url == self.original.base_url
-                && candidate.destination.document_id == self.original.document_id,
+                && candidate.destination.document_id == self.original.document_id
+                && map.profile == self.profile,
             "probe grant belongs to a different candidate"
         );
-        let current_original = self.connection.observe(store, candidate)?;
+        let current_original =
+            self.connection
+                .observe_with_profile(store, candidate, self.profile)?;
         ensure!(
             current_original.consistent(),
             "candidate state or access is unstable before probing"
@@ -144,7 +165,9 @@ impl DisposableDestinationSession {
         );
         let mut copy_candidate = candidate.clone();
         copy_candidate.destination = self.copy.clone();
-        let current_copy = self.connection.observe(store, &copy_candidate)?;
+        let current_copy =
+            self.connection
+                .observe_with_profile(store, &copy_candidate, self.profile)?;
         ensure!(
             current_copy.consistent(),
             "disposable copy state or access is unstable before probing"
@@ -222,6 +245,10 @@ impl DisposableDestinationSession {
                                 property,
                                 target,
                             } => {
+                                ensure!(
+                                    map.profile.is_legacy(),
+                                    "scalar reference edits require the legacy profile"
+                                );
                                 let value = if let Some(target) = target {
                                     let row = map
                                         .row_id(target)
@@ -229,6 +256,48 @@ impl DisposableDestinationSession {
                                     Value::from(row)
                                 } else {
                                     Value::from(0)
+                                };
+                                (record, property, value)
+                            }
+                            Edit::SetReferences {
+                                record,
+                                property,
+                                targets,
+                            } => {
+                                ensure!(
+                                    map.profile == BehaviorProfile::RefListV1
+                                        && targets.len() <= crate::references::MAX_TARGETS,
+                                    "multi-target edits require the bounded v1 profile"
+                                );
+                                let schema = source
+                                    .tables
+                                    .get(&record.data_source)
+                                    .and_then(|t| t.properties.get(property))
+                                    .context("reference edit schema is unavailable")?;
+                                ensure!(
+                                    schema.kind == "relation",
+                                    "reference edit targets a scalar property"
+                                );
+                                let mut rows = std::collections::BTreeSet::new();
+                                for target in targets {
+                                    ensure!(
+                                        schema.target.as_ref() == Some(&target.data_source),
+                                        "reference edit target belongs to another source"
+                                    );
+                                    let row = map
+                                        .row_id(target)
+                                        .context("reference edit target identity unavailable")?;
+                                    ensure!(
+                                        rows.insert(row),
+                                        "reference edit contains duplicate identities"
+                                    );
+                                }
+                                let value = if rows.is_empty() {
+                                    Value::Null
+                                } else {
+                                    let mut encoded = vec![Value::from("L")];
+                                    encoded.extend(rows.into_iter().map(Value::from));
+                                    Value::Array(encoded)
                                 };
                                 (record, property, value)
                             }
@@ -241,7 +310,23 @@ impl DisposableDestinationSession {
                             &mapping.destination_column,
                             &mut receipts,
                         )?;
-                        if source::same_scalar(&old, &value) {
+                        let no_op = if let Edit::SetReferences { .. } = edit {
+                            let target = source.tables[&record.data_source].properties[property]
+                                .target
+                                .as_ref()
+                                .context("reference edit target schema unavailable")?;
+                            let target = &map
+                                .tables
+                                .get(target)
+                                .context("reference target table unavailable")?
+                                .destination_table;
+                            crate::references::decode(&old, target).map_err(anyhow::Error::msg)?
+                                == crate::references::decode(&value, target)
+                                    .map_err(anyhow::Error::msg)?
+                        } else {
+                            source::same_scalar(&old, &value)
+                        };
+                        if no_op {
                             skipped_edits.push(serde_json::json!({"kind":"declared_no_op","edit":edit,"observed":old}));
                             continue;
                         }
@@ -296,17 +381,12 @@ impl DisposableDestinationSession {
                             }
                         };
                         let (table, row, mapping) = map.cell(record, property)?;
-                        let rows = self.connection.get(
+                        let rows = self.connection.records(
                             store,
-                            &[
-                                "api",
-                                "docs",
-                                &self.copy.document_id,
-                                "tables",
-                                &table.destination_table,
-                                "records",
-                            ],
+                            &self.copy.document_id,
+                            &table.destination_table,
                             &mut receipts,
+                            self.profile,
                         )?;
                         let actual = rows
                             .get("records")
@@ -328,12 +408,32 @@ impl DisposableDestinationSession {
                         let agrees = match expected {
                             SourceValue::Scalar(value) => source::same_scalar(value, actual),
                             SourceValue::References(targets) => {
-                                ensure!(targets.len() <= 1, "multi-target native query outside v0");
-                                match targets.first() {
-                                    Some(target) => map
-                                        .row_id(target)
-                                        .is_some_and(|row| actual.as_i64() == Some(row)),
-                                    None => actual.is_null() || actual.as_i64() == Some(0),
+                                if map.profile == BehaviorProfile::RefListV1 {
+                                    let schema =
+                                        &source.tables[&record.data_source].properties[property];
+                                    let metadata = &current_copy.tables[&table.destination_table]
+                                        .columns[&mapping.destination_column];
+                                    let (status, detail) = crate::references::compare(
+                                        schema.target.as_deref(),
+                                        targets,
+                                        actual,
+                                        &metadata.kind,
+                                        source,
+                                        map,
+                                    );
+                                    ensure!(status != crate::FindingStatus::Unresolved, "{detail}");
+                                    status == crate::FindingStatus::Matched
+                                } else {
+                                    ensure!(
+                                        targets.len() <= 1,
+                                        "multi-target native query outside v0"
+                                    );
+                                    match targets.first() {
+                                        Some(target) => map
+                                            .row_id(target)
+                                            .is_some_and(|row| actual.as_i64() == Some(row)),
+                                        None => actual.is_null() || actual.as_i64() == Some(0),
+                                    }
                                 }
                             }
                         };
@@ -360,6 +460,14 @@ impl DisposableDestinationSession {
                     return Ok(());
                 }
                 restoration_writes += 1;
+                let value = if let Some(target) = current_copy.tables[&table].columns[&column]
+                    .kind
+                    .strip_prefix("RefList:")
+                {
+                    crate::references::write_back(&value, target).map_err(anyhow::Error::msg)?
+                } else {
+                    value
+                };
                 self.connection.patch_cell(
                     store,
                     &self.copy.document_id,
@@ -381,7 +489,9 @@ impl DisposableDestinationSession {
             if let Some(error) = &restore_error {
                 bail!("probe restoration failed; disposable copy is no longer reusable: {error}");
             }
-            let final_copy = self.connection.observe(store, &copy_candidate)?;
+            let final_copy =
+                self.connection
+                    .observe_with_profile(store, &copy_candidate, self.profile)?;
             receipts.extend(final_copy.receipts.clone());
             ensure!(
                 final_copy.consistent(),
@@ -409,7 +519,9 @@ impl DisposableDestinationSession {
                 final_revision == expected_revision,
                 "scratch action history does not match the bounded edits and restoration; concurrent or no-op effects require separate reconciliation"
             );
-            let final_original = self.connection.observe(store, candidate)?;
+            let final_original =
+                self.connection
+                    .observe_with_profile(store, candidate, self.profile)?;
             receipts.extend(final_original.receipts.clone());
             ensure!(
                 final_original.consistent(),
@@ -464,17 +576,12 @@ impl DisposableDestinationSession {
         column: &str,
         receipts: &mut Vec<Digest>,
     ) -> Result<Value> {
-        let records = self.connection.get(
+        let records = self.connection.records(
             store,
-            &[
-                "api",
-                "docs",
-                &self.copy.document_id,
-                "tables",
-                table,
-                "records",
-            ],
+            &self.copy.document_id,
+            table,
             receipts,
+            self.profile,
         )?;
         records
             .get("records")

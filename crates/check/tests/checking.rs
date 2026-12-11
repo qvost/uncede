@@ -414,6 +414,96 @@ fn finding<'a>(evaluation: &'a EvaluatedCandidate, id: &str) -> &'a Finding {
 }
 
 #[test]
+fn destination_observation_factors_receipts_without_dropping_direct_extras() {
+    let mut fixture = Fixture::new(json!(3), json!(6), false);
+    fixture.revise_capture(|observation, _| {
+        if observation.id == "tasks-rows" {
+            observation
+                .transformations
+                .push("Authored byte-equality control".into());
+        }
+    });
+    let server = HttpControl::new(Options {
+        reference: 1,
+        ..Default::default()
+    });
+    let contract = freeze(&fixture.store, &fixture.capture).unwrap();
+    let evaluation = evaluate_fixture(&fixture, &server);
+    validate_finding_inventory(
+        &contract,
+        evaluation
+            .findings()
+            .iter()
+            .map(|finding| finding.obligation.as_str()),
+    )
+    .unwrap();
+    let shared = evaluation.findings()[0]
+        .evidence
+        .first()
+        .expect("every finding has a shared destination observation")
+        .clone();
+    let artifact: Value = fixture.store.read_json(&shared).unwrap();
+    assert_eq!(artifact["format_version"], 1);
+    assert_eq!(artifact["kind"], "destination_observation");
+    assert_eq!(artifact.as_object().unwrap().len(), 3);
+    let receipts: Vec<Digest> = serde_json::from_value(artifact["receipts"].clone()).unwrap();
+    let paths = receipts
+        .iter()
+        .map(|digest| {
+            let receipt: Value = fixture.store.read_json(digest).unwrap();
+            let body: Digest = serde_json::from_value(receipt["body"].clone()).unwrap();
+            assert!(!fixture.store.read(&body).unwrap().is_empty());
+            receipt["path"].as_str().unwrap().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/docs/candidate/states",
+            "/api/docs/candidate/access",
+            "/api/profile/user",
+            "/api/docs/candidate/tables",
+            "/api/docs/candidate/tables/Customers/columns",
+            "/api/docs/candidate/tables/Customers/records",
+            "/api/docs/candidate/tables/Tasks/columns",
+            "/api/docs/candidate/tables/Tasks/records",
+            "/api/docs/candidate/access",
+            "/api/docs/candidate/states",
+        ]
+    );
+    for finding in evaluation.findings() {
+        assert_eq!(finding.evidence.first(), Some(&shared));
+    }
+    let disclosure = finding(&evaluation, "source:native_channel_byte_equality");
+    assert_eq!(
+        disclosure.evidence,
+        vec![shared.clone(), fixture.capture.clone()]
+    );
+    assert_eq!(
+        finding(&evaluation, "snapshot:tasks:T1:customer").status,
+        FindingStatus::Changed
+    );
+    let report: EvaluatedCandidate = fixture
+        .store
+        .read_json(&evaluation.persist(&fixture.store).unwrap())
+        .unwrap();
+    assert_eq!(report.findings().len(), contract.obligations.len());
+    assert!(
+        report
+            .findings()
+            .iter()
+            .all(|item| item.evidence[0] == shared)
+    );
+    let persisted = fixture
+        .store
+        .read(&evaluation.persist(&fixture.store).unwrap())
+        .unwrap();
+    let persisted: Value = serde_json::from_slice(&persisted).unwrap();
+    assert_eq!(persisted["evaluation_encoding"], "finding_dictionary_v1");
+    assert!(persisted["finding_results"].as_array().unwrap().len() < report.findings().len());
+}
+
+#[test]
 fn correct_snapshots_match_but_synthetic_source_cannot_mint_native_edit_evidence() {
     let fixture = Fixture::new(json!(3), json!(6), false);
     let server = HttpControl::new(Options::default());

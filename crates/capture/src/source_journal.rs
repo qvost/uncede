@@ -90,6 +90,15 @@ impl SourceJournal {
             .db
             .query_row("SELECT COUNT(*) FROM receipts", [], |row| row.get(0))?)
     }
+
+    pub(crate) fn receipts_since(&self, count: u64) -> Result<Vec<Digest>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT digest FROM receipts ORDER BY sequence LIMIT -1 OFFSET ?")?;
+        let rows = statement.query_map([count], |row| row.get::<_, String>(0))?;
+        rows.map(|row| row?.parse().map_err(anyhow::Error::msg))
+            .collect()
+    }
 }
 
 fn private_file(path: &Path) -> Result<File> {

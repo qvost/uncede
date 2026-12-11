@@ -19,6 +19,8 @@
 
 The initial route supports plain title and rich text values, numbers, checkboxes, single references between captured tables, and the reviewed formula `prop("Number property") * 2`.
 
+The explicit `v1-reflist-int32-double` profile adds native reference lists with at most 100 distinct captured targets per field. Empty membership uses the native empty reference-list value. Nonempty lists require an acyclic table dependency graph so target rows exist before dependent rows are inserted. The default profile remains `v0-single-ref-int32-double`.
+
 Every formula operand row must contain an integer in the signed 32-bit domain at capture. A `null` or out-of-domain operand fails that integer-domain check, marks the formula property `Omitted`, and blocks migration if required by the frozen contract unless `--materialize-unsupported-formulas` (`materialize_unsupported_formulas`) is set explicitly. With explicit materialization, `null` and numeric captured formula results map to `ColumnKind::Numeric` with `Disposition::Materialized` and no recalculation claim. The active doubling formula also uses `Numeric`, including when the source input is an integer. The compiler emits its own formula template and generated column identifiers.
 
 Mappings retain source data source, property, and record IDs. `DestinationRowOrder::SourceId` assigns dense row IDs `1..=N` in source record order; `DestinationRowOrder::ReverseSourceId` reverses those dense destination row IDs (`N..=1`) while keeping distinct source rows bound to their own identities even when displayed names match. Relations resolve by source identity. Required relations with uncaptured targets block migration.

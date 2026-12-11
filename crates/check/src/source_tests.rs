@@ -91,6 +91,7 @@ impl Fixture {
         let trace = SourceTraceEvidence {
             format_version: FORMAT_VERSION,
             capture: store.put_json(&manifest).unwrap(),
+            contract: None,
             origin: EvidenceOrigin::Native,
             obligation: obligation.into(),
             assumptions: vec!["controlled receipt admission input".into()],
@@ -385,6 +386,7 @@ fn materialized_formula_query_is_disproved_even_when_a_later_query_is_plain_data
     let contract = BehaviorContract {
         format_version: FORMAT_VERSION,
         capture: fixture.trace.capture.clone(),
+        behavior_profile: BehaviorProfile::LegacyV0,
         obligations: vec![],
         inventory: vec![],
         inputs: Default::default(),
@@ -591,4 +593,239 @@ fn unfamiliar_capture_limit_codes_remain_required_observation_gaps() {
             .iter()
             .any(|obligation| obligation.id == "gap:0" && obligation.required)
     );
+}
+
+impl Fixture {
+    fn paginated_references(&mut self) {
+        let customers = self.source.tables.get_mut("customers").unwrap();
+        for i in 3..=27 {
+            customers
+                .records
+                .insert(format!("C{i}"), SourceRecord::default());
+        }
+        let targets: Vec<_> = (1..=26)
+            .map(|i| record("customers", &format!("C{i}")))
+            .collect();
+        self.trace.contract = Some(Digest::of(b"authored v1 contract"));
+        self.trace.steps = vec![
+            TraceStep::Edit {
+                edit: Edit::SetReferences {
+                    record: record("tasks", "T1"),
+                    property: "customer".into(),
+                    targets,
+                },
+            },
+            TraceStep::Query {
+                query: Query::Reference {
+                    record: record("tasks", "T1"),
+                    property: "customer".into(),
+                },
+            },
+        ];
+        let requested: Vec<_> = (1..=26).map(|i| json!({"id":format!("C{i}")})).collect();
+        let first = observed(
+            &self.store,
+            &self.trace.obligation,
+            0,
+            "PATCH",
+            "/v1/pages/T1",
+            Some(json!({"properties":{"customer":{"relation":requested}}})),
+            json!({"object":"page","id":"T1","parent":{"data_source_id":"tasks"},"properties":{
+                "Customer":{"id":"customer","type":"relation","has_more":true,"relation":&requested[..25]}
+            }}),
+        );
+        self.trace.observations = vec![first];
+        for step in [0, 1] {
+            for page in 0..2 {
+                let values: Vec<_> = (1 + page * 25..=(26.min((page + 1) * 25)))
+                    .map(|i| json!({"id":"customer","type":"relation","relation":{"id":format!("C{i}")}})).collect();
+                let mut receipt = observed(
+                    &self.store,
+                    &self.trace.obligation,
+                    step,
+                    "GET",
+                    "/v1/pages/T1/properties/customer",
+                    None,
+                    json!({"object":"list","results":values,"has_more":page==0,"next_cursor":if page==0 {json!(format!("sha256:{}", Digest::of(b"authored opaque continuation")))} else {Value::Null}}),
+                );
+                receipt.id = format!("step{step}-page{page}");
+                receipt.observed_ms = 4 + self.trace.observations.len() as u64;
+                receipt
+                    .request
+                    .query
+                    .insert("page_size".into(), vec!["25".into()]);
+                if page == 1 {
+                    receipt.request.query.insert(
+                        "start_cursor".into(),
+                        vec![format!(
+                            "sha256:{}",
+                            Digest::of(b"authored opaque continuation")
+                        )],
+                    );
+                }
+                receipt.enumeration = Some(EnumerationReceipt {
+                    series: format!("step{step}"),
+                    ordinal: page,
+                    has_more: page == 0,
+                    next_receipt: (page == 0).then(|| format!("step{step}-page1")),
+                });
+                self.trace.observations.push(receipt);
+            }
+        }
+    }
+}
+
+#[test]
+fn v1_native_trace_requires_original_complete_cursor_chains_after_edits_and_queries() {
+    let mut fixture = Fixture::new();
+    fixture.paginated_references();
+    let read = |trace: &SourceTraceEvidence| {
+        native_trace_queries_with_profile(
+            &fixture.store,
+            &fixture.source,
+            trace,
+            BehaviorProfile::RefListV1,
+        )
+    };
+    let values = read(&fixture.trace).unwrap();
+    assert!(matches!(&values[..], [SourceValue::References(targets)] if targets.len() == 26));
+    assert!(native_trace_queries(&fixture.store, &fixture.source, &fixture.trace).is_err());
+    for corruption in 0..12 {
+        let mut trace = fixture.trace.clone();
+        match corruption {
+            0 => {
+                trace.observations.pop();
+            }
+            1 => {
+                trace.observations[4]
+                    .request
+                    .query
+                    .insert("start_cursor".into(), vec!["wrong".into()]);
+            }
+            2 => {
+                trace.observations[1]
+                    .enumeration
+                    .as_mut()
+                    .unwrap()
+                    .next_receipt = None;
+            }
+            3 => {
+                trace.observations[2].enumeration.as_mut().unwrap().ordinal = 2;
+            }
+            4 => {
+                trace.observations[3].request.path.push_str("-wrong");
+            }
+            5 => {
+                trace.contract = None;
+            }
+            6 => {
+                let mut body: Value = fixture
+                    .store
+                    .read_json(&trace.observations[4].response.body)
+                    .unwrap();
+                body["results"][0]["relation"]["id"] = json!("C1");
+                trace.observations[4].response.body = fixture.store.put_json(&body).unwrap();
+            }
+            7 => {
+                trace.observations[0].request.body.as_mut().unwrap()["properties"]["customer"]["relation"]
+                    [0]["id"] = json!("C27");
+            }
+            8 => {
+                trace.observations[4].kind = ObservationKind::SourceTrace {
+                    trace: trace.obligation.clone(),
+                    step: 0,
+                };
+            }
+            9..=11 => {
+                let mut body: Value = fixture
+                    .store
+                    .read_json(&trace.observations[0].response.body)
+                    .unwrap();
+                match corruption {
+                    9 => {
+                        body["object"] = json!("error");
+                    }
+                    10 => {
+                        body["in_trash"] = json!(true);
+                    }
+                    11 => {
+                        body["archived"] = json!(true);
+                    }
+                    _ => unreachable!(),
+                }
+                trace.observations[0].response.body = fixture.store.put_json(&body).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            read(&trace).is_err(),
+            "corruption {corruption} was admitted"
+        );
+    }
+}
+
+#[test]
+fn v1_native_trace_accepts_exact_cursor_header_transformation_and_keeps_chain_guards() {
+    let mut fixture = Fixture::new();
+    fixture.paginated_references();
+    // Authored Native-branch inputs, not native service evidence or Capture answers.
+    for receipt in &mut fixture.trace.observations[1..] {
+        receipt
+            .response
+            .headers
+            .insert("x-request-id".into(), "continuation=[REDACTED]; end".into());
+        receipt.transformations = vec![
+            "Response JSON re-encoded with named transport redactions; original byte equality is not claimed".into(),
+            "Redacted continuation metadata from a response header".into(),
+            "Opaque pagination cursors replaced by sha256 commitments; continuation bytes are not retained".into(),
+        ];
+    }
+    let read = |trace: &SourceTraceEvidence| {
+        native_trace_queries_with_profile(
+            &fixture.store,
+            &fixture.source,
+            trace,
+            BehaviorProfile::RefListV1,
+        )
+    };
+    let expected: Vec<_> = (1..=26)
+        .map(|i| record("customers", &format!("C{i}")))
+        .collect();
+    let values = read(&fixture.trace).unwrap();
+    assert!(
+        matches!(values.as_slice(), [SourceValue::References(targets)] if targets == &expected)
+    );
+    // Both the edit-confirmation chain and the declared-query chain stay strict.
+    for first in [1, 3] {
+        for unknown in [
+            "unreviewed metadata transformation",
+            "Redacted continuation metadata from a response header and normalized relation targets",
+            "Redacted continuation metadata from an error message",
+        ] {
+            let mut trace = fixture.trace.clone();
+            trace.observations[first]
+                .transformations
+                .push(unknown.into());
+            assert!(
+                read(&trace)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unreviewed transformations")
+            );
+        }
+        let mut trace = fixture.trace.clone();
+        trace.observations[first + 1].request.query.insert(
+            "start_cursor".into(),
+            vec![format!("sha256:{}", Digest::of(b"different continuation"))],
+        );
+        assert!(
+            read(&trace)
+                .unwrap_err()
+                .to_string()
+                .contains("cursor request differs")
+        );
+        let mut trace = fixture.trace.clone();
+        trace.observations[first].response.status = 429;
+        assert!(read(&trace).is_err());
+    }
 }

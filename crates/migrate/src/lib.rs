@@ -67,11 +67,15 @@ pub fn assess_frozen_with_allocation(
     let source = ObjectStore::new(&request.capture_store);
     let store = ObjectStore::new(&request.output);
     copy_capture_graph(&source, &store, &request.capture)?;
-    store.put_json(contract)?;
+    ensure!(
+        store.put_json(contract)? == request.contract,
+        "stored contract differs from its supplied digest"
+    );
     let plan = lower::lower(
         &store,
         request.capture.clone(),
         request.contract.clone(),
+        contract,
         request.materialize_unsupported_formulas,
         destination_row_order,
     )?;
@@ -103,10 +107,16 @@ pub fn load_plan(run_dir: &Path, digest: &Digest) -> Result<Plan> {
         plan.format_version == FORMAT_VERSION,
         "unsupported migration plan version"
     );
+    let contract: BehaviorContract = store.read_json(&plan.contract)?;
+    ensure!(
+        Digest::of(&serde_json::to_vec(&contract)?) == plan.contract,
+        "stored contract digest differs from plan"
+    );
     let reconstructed = lower::lower(
         &store,
         plan.capture.clone(),
         plan.contract.clone(),
+        &contract,
         plan.materialize_unsupported_formulas,
         plan.destination_row_order,
     )?;

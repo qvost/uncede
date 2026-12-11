@@ -127,6 +127,7 @@ fn fixture() -> Fixture {
         .put_json(&BehaviorContract {
             format_version: 1,
             capture: capture.clone(),
+            behavior_profile: Default::default(),
             inputs: Default::default(),
             inventory: Vec::new(),
             obligations: vec![
@@ -517,10 +518,13 @@ enum Fault {
     None,
     LoseCreation,
     LoseRowWrite,
+    LoseApplyBeforeEffect,
     ConcurrentAfterRowWrite,
     ConcurrentBeforeReferenceWrite,
+    ConcurrentDuringRefListInsert,
     ConcurrentBetweenEffects,
     OversizeNativePrecondition,
+    RejectRefListPrecondition,
     ConflictingCreationMarker,
 }
 
@@ -668,53 +672,105 @@ impl Server {
                         state.apply_calls += 1;
                         state.apply_bodies.push(body.clone());
                         let action = &body[0];
-                        if matches!(fault, Fault::ConcurrentBeforeReferenceWrite)
-                            && action[0] == "BulkAddOrUpdateRecord"
-                        {
-                            state
-                                .tables
-                                .get_mut("Tasks")
-                                .unwrap()
-                                .1
-                                .get_mut(&1)
-                                .unwrap()
-                                .insert("P1".into(), json!(1));
-                            state.number += 1;
-                        }
-                        simulate_protocol_action(&mut state, action);
-                        if matches!(fault, Fault::OversizeNativePrecondition)
-                            && action[0] == "BulkAddRecord"
-                            && action[1] == "Tasks"
-                        {
-                            state
-                                .tables
-                                .get_mut("Tasks")
-                                .unwrap()
-                                .1
-                                .get_mut(&1)
-                                .unwrap()
-                                .insert("manualSort".into(), json!("x".repeat(1024 * 1024)));
-                        }
-                        state.number += 1;
-                        let is_customer_rows =
-                            action[0] == "BulkAddRecord" && action[1] == "Customers";
-                        if is_customer_rows
-                            && matches!(fault, Fault::LoseRowWrite | Fault::ConcurrentAfterRowWrite)
-                        {
-                            if matches!(fault, Fault::ConcurrentAfterRowWrite) {
+                        let rejected_reflist_precondition =
+                            matches!(fault, Fault::RejectRefListPrecondition)
+                                && action[0] == "BulkAddOrUpdateRecord"
+                                && action[2].as_object().is_some_and(|require| {
+                                    require.values().any(|values| {
+                                        values.as_array().is_some_and(|rows| {
+                                            rows.iter().any(|value| {
+                                                value.as_array().is_some_and(|items| {
+                                                    items.first().and_then(Value::as_str)
+                                                        == Some("L")
+                                                })
+                                            })
+                                        })
+                                    })
+                                });
+                        if rejected_reflist_precondition {
+                            status = 500;
+                            json!({"error":"authored control: RefList equality predicate rejected"})
+                        } else {
+                            let is_customer_rows =
+                                action[0] == "BulkAddRecord" && action[1] == "Customers";
+                            if is_customer_rows && matches!(fault, Fault::LoseApplyBeforeEffect) {
+                                let customer_apply_count = state
+                                    .apply_bodies
+                                    .iter()
+                                    .filter(|body| {
+                                        body[0][0] == "BulkAddRecord" && body[0][1] == "Customers"
+                                    })
+                                    .count();
+                                if customer_apply_count == 1 {
+                                    continue;
+                                }
+                            }
+                            if matches!(fault, Fault::ConcurrentBeforeReferenceWrite)
+                                && action[0] == "BulkAddOrUpdateRecord"
+                            {
                                 state
                                     .tables
-                                    .get_mut("Customers")
+                                    .get_mut("Tasks")
                                     .unwrap()
                                     .1
                                     .get_mut(&1)
                                     .unwrap()
-                                    .insert("P1".into(), json!("Owner edit"));
+                                    .insert("P1".into(), json!(1));
                                 state.number += 1;
                             }
-                            continue;
+                            simulate_protocol_action(&mut state, action);
+                            if matches!(fault, Fault::OversizeNativePrecondition)
+                                && action[0] == "BulkAddRecord"
+                                && action[1] == "Tasks"
+                            {
+                                state
+                                    .tables
+                                    .get_mut("Tasks")
+                                    .unwrap()
+                                    .1
+                                    .get_mut(&1)
+                                    .unwrap()
+                                    .insert("manualSort".into(), json!("x".repeat(1024 * 1024)));
+                            }
+                            state.number += 1;
+                            if matches!(fault, Fault::ConcurrentDuringRefListInsert)
+                                && action[0] == "BulkAddRecord"
+                                && action[1] == "Tasks"
+                            {
+                                let id = action[2][0].as_i64().unwrap();
+                                state
+                                    .tables
+                                    .get_mut("Tasks")
+                                    .unwrap()
+                                    .1
+                                    .get_mut(&id)
+                                    .unwrap()
+                                    .insert("P1".into(), json!(["L", 2]));
+                                state.number += 1;
+                            }
+                            let is_customer_rows =
+                                action[0] == "BulkAddRecord" && action[1] == "Customers";
+                            if is_customer_rows
+                                && matches!(
+                                    fault,
+                                    Fault::LoseRowWrite | Fault::ConcurrentAfterRowWrite
+                                )
+                            {
+                                if matches!(fault, Fault::ConcurrentAfterRowWrite) {
+                                    state
+                                        .tables
+                                        .get_mut("Customers")
+                                        .unwrap()
+                                        .1
+                                        .get_mut(&1)
+                                        .unwrap()
+                                        .insert("P1".into(), json!("Owner edit"));
+                                    state.number += 1;
+                                }
+                                continue;
+                            }
+                            json!({"actionNum":state.number,"actionHash":format!("hash{}",state.number),"retValues":[],"isModification":true})
                         }
-                        json!({"actionNum":state.number,"actionHash":format!("hash{}",state.number),"retValues":[],"isModification":true})
                     }
                     _ => {
                         let segments: Vec<_> = path.split('/').collect();
@@ -917,12 +973,36 @@ fn only_current_process_verified_states_can_skip_a_redundant_full_scan() {
         .len();
     migrate(&fixture, &plan, &connection).unwrap();
     let reads = server.state.lock().unwrap().table_inventory_reads;
-    assert_eq!(reads, count + 4);
+    assert_eq!(reads, count + 3);
     migrate(&fixture, &plan, &connection).unwrap();
     assert_eq!(
         server.state.lock().unwrap().table_inventory_reads,
         reads + 1
     );
+}
+
+#[test]
+fn lost_request_before_apply_restarts_without_full_reobserve() {
+    let fixture = fixture();
+    let plan = assessment(&fixture).plan;
+    let server = Server::start(Fault::LoseApplyBeforeEffect, true);
+    let connection = server.connection();
+    assert!(migrate(&fixture, &plan, &connection).is_err());
+    let reads_after_failure = server.state.lock().unwrap().table_inventory_reads;
+    let candidate = migrate(&fixture, &plan, &connection).unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(candidate.candidate.tables[0].rows.len(), 2);
+    assert_eq!(state.create_calls, 1);
+    assert_eq!(state.tables["Customers"].1.len(), 2);
+    let customer_row_applies = state
+        .apply_bodies
+        .iter()
+        .filter(|body| body[0][0] == "BulkAddRecord" && body[0][1] == "Customers")
+        .count();
+    assert_eq!(customer_row_applies, 2);
+    // Stored before_state + unchanged head means restart skips the full observe
+    // for the interrupted effect and only does head checks / post-apply observes.
+    assert_eq!(state.table_inventory_reads, reads_after_failure + 3);
 }
 
 #[test]
@@ -1198,4 +1278,197 @@ fn unexpectedly_large_native_precondition_is_refused_before_reference_write() {
             .all(|body| body[0][0] != "BulkAddOrUpdateRecord")
     );
     assert_eq!(state.tables["Tasks"].1[&1]["P1"], 0);
+}
+
+fn reflist_fixture() -> Fixture {
+    let mut fixture = fixture();
+    replace_observation(
+        &mut fixture,
+        |kind| matches!(kind, ObservationKind::Rows { data_source } if data_source == "customers"),
+        |body| {
+            let template = body["results"][0].clone();
+            body["results"] = Value::Array(
+                (1..=27)
+                    .map(|i| {
+                        let mut row = template.clone();
+                        row["id"] = json!(format!("c{i:02}"));
+                        row
+                    })
+                    .collect(),
+            );
+        },
+    );
+    replace_observation(
+        &mut fixture,
+        |kind| matches!(kind, ObservationKind::Rows { data_source } if data_source == "tasks"),
+        |body| {
+            let template = body["results"][0].clone();
+            body["results"] = Value::Array(
+                [0, 1, 2, 26]
+                    .into_iter()
+                    .map(|count| {
+                        let mut row = template.clone();
+                        row["id"] = json!(format!("t{count:02}"));
+                        row["properties"]["Customer"]["relation"] = json!(
+                            (1..=count)
+                                .map(|i| json!({"id":format!("c{i:02}")}))
+                                .collect::<Vec<_>>()
+                        );
+                        row
+                    })
+                    .collect(),
+            );
+        },
+    );
+    let store = ObjectStore::new(&fixture.path);
+    let mut contract: BehaviorContract = store.read_json(&fixture.contract).unwrap();
+    contract.behavior_profile = uncede_artifact::BehaviorProfile::RefListV1;
+    fixture.contract = store.put_json(&contract).unwrap();
+    fixture
+}
+
+#[test]
+fn reflist_profile_lowers_all_cardinalities_and_recovers_guarded_writes() {
+    let fixture = reflist_fixture();
+    let assessed = assessment(&fixture);
+    assert!(assessed.ready, "{:?}", assessed.blockers);
+    let plan = load_plan(&fixture.path.join("run"), &assessed.plan).unwrap();
+    assert_eq!(
+        plan.behavior_profile,
+        uncede_artifact::BehaviorProfile::RefListV1
+    );
+    assert_eq!(
+        plan.tables[1]
+            .columns
+            .iter()
+            .find(|c| c.id == "P1")
+            .unwrap()
+            .grist_definition()["type"],
+        "RefList:Customers"
+    );
+    for (row, count) in plan.tables[1].rows.iter().zip([0, 1, 2, 26]) {
+        let expected = if count == 0 {
+            Value::Null
+        } else {
+            let mut encoded = vec![json!("L")];
+            encoded.extend((1..=count).map(Value::from));
+            Value::Array(encoded)
+        };
+        assert_eq!(row.references["P1"], expected);
+    }
+    let server = Server::start(Fault::LoseRowWrite, true);
+    let connection = server.connection();
+    assert!(migrate(&fixture, &assessed.plan, &connection).is_err());
+    let candidate = migrate(&fixture, &assessed.plan, &connection).unwrap();
+    assert_eq!(candidate.candidate.tables[1].rows.len(), 4);
+    migrate(&fixture, &assessed.plan, &connection).unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.create_calls, 1);
+    assert_eq!(state.tables["Tasks"].1[&1]["P1"], Value::Null);
+    assert_eq!(state.tables["Tasks"].1[&2]["P1"], json!(["L", 1]));
+    assert_eq!(state.tables["Tasks"].1[&3]["P1"], json!(["L", 1, 2]));
+    let large = state.tables["Tasks"].1[&4]["P1"].as_array().unwrap();
+    assert_eq!(large.len(), 27);
+    assert_eq!(large.last(), Some(&json!(26)));
+}
+
+#[test]
+fn reflist_row_write_detects_and_retains_a_concurrent_owner_edit() {
+    let fixture = reflist_fixture();
+    let assessed = assessment(&fixture);
+    assert!(assessed.ready);
+    let server = Server::start(Fault::ConcurrentDuringRefListInsert, true);
+    let connection = server.connection();
+    for _ in 0..2 {
+        assert!(migrate(&fixture, &assessed.plan, &connection).is_err());
+    }
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.tables["Tasks"].1[&1]["P1"], json!(["L", 2]));
+    assert_eq!(state.apply_calls, 5);
+}
+
+#[test]
+fn reflist_migration_never_matches_on_ref_list_and_writes_after_target_rows() {
+    let fixture = reflist_fixture();
+    let assessed = assessment(&fixture);
+    assert!(assessed.ready, "{:?}", assessed.blockers);
+    let rejected_server = Server::start(Fault::RejectRefListPrecondition, true);
+    let old_request = json!([
+        "BulkAddOrUpdateRecord",
+        "Projects",
+        {"id":[1],"P3":[["L",1,25]]},
+        {"P3":[["L",1,25]]},
+        {"add":false,"update":true,"on_many":"none"}
+    ]);
+    let error = rejected_server
+        .connection()
+        .apply("doc1", &old_request)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("HTTP 500"), "{error}");
+
+    let server = Server::start(Fault::RejectRefListPrecondition, true);
+    let connection = server.connection();
+    migrate(&fixture, &assessed.plan, &connection).unwrap();
+
+    let state = server.state.lock().unwrap();
+    let actions: Vec<_> = state
+        .apply_bodies
+        .iter()
+        .map(|body| body[0].clone())
+        .collect();
+    let people_rows = actions
+        .iter()
+        .position(|action| action[0] == "BulkAddRecord" && action[1] == "Customers")
+        .unwrap();
+    let task_rows = actions
+        .iter()
+        .position(|action| action[0] == "BulkAddRecord" && action[1] == "Tasks")
+        .unwrap();
+    assert!(people_rows < task_rows);
+    assert!(actions.iter().all(|action| {
+        !(action[0] == "BulkAddOrUpdateRecord"
+            && action[2].as_object().is_some_and(|require| {
+                require.values().any(|values| {
+                    values.as_array().is_some_and(|rows| {
+                        rows.iter().any(|value| {
+                            value.as_array().is_some_and(|items| {
+                                items.first().and_then(Value::as_str) == Some("L")
+                            })
+                        })
+                    })
+                })
+            }))
+    }));
+    let task_rows = &state.tables["Tasks"].1;
+    assert_eq!(task_rows[&1]["P1"], Value::Null);
+    assert_eq!(task_rows[&2]["P1"], json!(["L", 1]));
+    assert_eq!(task_rows[&3]["P1"], json!(["L", 1, 2]));
+    let largest = task_rows
+        .values()
+        .find(|row| row["P1"].as_array().is_some_and(|v| v.len() == 27))
+        .unwrap();
+    assert_eq!(largest["P1"][26], json!(26));
+}
+
+#[test]
+fn reflist_plan_rejects_profile_or_compiler_changes_and_preserves_legacy_json() {
+    let fixture = reflist_fixture();
+    let assessed = assessment(&fixture);
+    let run = fixture.path.join("run");
+    let store = ObjectStore::new(&run);
+    let plan = load_plan(&run, &assessed.plan).unwrap();
+    let mut changed = plan.clone();
+    changed.behavior_profile = Default::default();
+    assert!(load_plan(&run, &store.put_json(&changed).unwrap()).is_err());
+    let mut changed = plan;
+    changed.compiler.push_str("different executable");
+    assert!(load_plan(&run, &store.put_json(&changed).unwrap()).is_err());
+    let legacy = self::fixture();
+    let assessed = assessment(&legacy);
+    let legacy = load_plan(&legacy.path.join("run"), &assessed.plan).unwrap();
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("behavior_profile").is_none());
+    let round_trip: Plan = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(serde_json::to_value(round_trip).unwrap(), serialized);
 }

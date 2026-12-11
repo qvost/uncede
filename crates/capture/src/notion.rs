@@ -94,6 +94,7 @@ struct Collector<'a> {
     total_bytes: usize,
     row_count: usize,
     stopped: bool,
+    cursor_commitments: bool,
 }
 
 /// Capture explicitly selected Notion data sources with read operations only.
@@ -101,6 +102,19 @@ struct Collector<'a> {
 pub fn capture_notion(
     request: NotionCaptureRequest,
     connection: &NotionConnection,
+) -> Result<SealedCapture> {
+    capture_notion_with_profile(
+        request,
+        connection,
+        uncede_artifact::BehaviorProfile::LegacyV0,
+    )
+}
+
+/// Explicit v1 capture retains cursor commitments for independent continuation checking.
+pub fn capture_notion_with_profile(
+    request: NotionCaptureRequest,
+    connection: &NotionConnection,
+    profile: uncede_artifact::BehaviorProfile,
 ) -> Result<SealedCapture> {
     request.bounds.validate()?;
     ensure!(
@@ -148,7 +162,14 @@ pub fn capture_notion(
             parent: None,
         },
         store: ObjectStore::new(&request.output), requests: 0, total_bytes: 0, row_count: 0, stopped: false,
+        cursor_commitments: !profile.is_legacy(),
     };
+    if collector.cursor_commitments {
+        collector
+            .manifest
+            .assumptions
+            .push(crate::CURSOR_COMMITMENTS.into());
+    }
     let sources = collector.manifest.scope.data_sources.clone();
     let mut schemas = BTreeMap::<String, Value>::new();
     for source in &sources {
@@ -388,9 +409,16 @@ impl Collector<'_> {
                 "Retained JSON was re-encoded; original native byte equality is not claimed".into(),
             ];
             let mut response_headers = BTreeMap::new();
+            let mut runtime_retry_after = None;
             let (status, original) = match builder.send() {
                 Ok(mut response) => {
                     let status = response.status().as_u16();
+                    // Retained metadata must not control the actual retry delay.
+                    runtime_retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok());
                     for (key, value) in response.headers() {
                         if safe_response_header(key.as_str())
                             && let Ok(value) = value.to_str()
@@ -493,10 +521,26 @@ impl Collector<'_> {
                         .push("Redacted continuation metadata from an error message".into());
                 }
                 for value in response_headers.values_mut() {
-                    if value == cursor {
+                    if self.cursor_commitments && value.contains(cursor) {
+                        *value = value.replace(cursor, REDACTED);
+                        transformations
+                            .push("Redacted continuation metadata from a response header".into());
+                    } else if value == cursor {
                         *value = REDACTED.into();
                     }
                 }
+            }
+            if self.cursor_commitments
+                && enumeration.is_some()
+                && let Some(cursor) = original
+                    .as_ref()
+                    .and_then(|body| body.get("next_cursor"))
+                    .and_then(Value::as_str)
+            {
+                retained["next_cursor"] = json!(format!(
+                    "sha256:{}",
+                    uncede_artifact::Digest::of(cursor.as_bytes())
+                ));
             }
             let body_digest = self.store.put_json(&retained)?;
             let mut request_body = operation.body.clone();
@@ -509,6 +553,33 @@ impl Collector<'_> {
                     values.fill(REDACTED.into());
                     transformations.push("Redacted request continuation metadata".into());
                 }
+            }
+            if self.cursor_commitments && enumeration.is_some() {
+                if let Some(cursor) = operation
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.get("start_cursor"))
+                    .and_then(Value::as_str)
+                {
+                    request_body
+                        .as_mut()
+                        .expect("original request body present")["start_cursor"] = json!(format!(
+                        "sha256:{}",
+                        uncede_artifact::Digest::of(cursor.as_bytes())
+                    ));
+                }
+                if let Some(cursors) = operation.query.get("start_cursor") {
+                    query.insert(
+                        "start_cursor".into(),
+                        cursors
+                            .iter()
+                            .map(|cursor| {
+                                format!("sha256:{}", uncede_artifact::Digest::of(cursor.as_bytes()))
+                            })
+                            .collect(),
+                    );
+                }
+                transformations.push(crate::CURSOR_TRANSFORMATION.into());
             }
             let receipt = self.manifest.observations.len();
             self.manifest.observations.push(ObservationReceipt {
@@ -548,17 +619,21 @@ impl Collector<'_> {
                 == Some("public_api_request_blocked");
             let retryable = !blocked && matches!(status, 429 | 500 | 502 | 503 | 504 | 529 | 599);
             if retryable && attempt + 1 < self.bounds.max_attempts {
-                let seconds = response_headers
-                    .get("retry-after")
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .or_else(|| {
-                        original
-                            .as_ref()
-                            .and_then(|value| value.pointer("/additional_data/retry_after"))
-                            .and_then(Value::as_str)
-                            .and_then(|value| value.parse().ok())
-                    })
-                    .unwrap_or(1_u64 << attempt.min(8));
+                let seconds = if self.cursor_commitments {
+                    runtime_retry_after
+                } else {
+                    response_headers
+                        .get("retry-after")
+                        .and_then(|value| value.parse::<u64>().ok())
+                }
+                .or_else(|| {
+                    original
+                        .as_ref()
+                        .and_then(|value| value.pointer("/additional_data/retry_after"))
+                        .and_then(Value::as_str)
+                        .and_then(|value| value.parse().ok())
+                })
+                .unwrap_or(1_u64 << attempt.min(8));
                 let delay = Duration::from_secs(seconds)
                     .saturating_add(Duration::from_millis(now_ms() % 251));
                 if delay
@@ -799,9 +874,10 @@ impl Collector<'_> {
         let mut previous: Option<usize> = None;
         for ordinal in 0..self.bounds.max_pages_per_enumeration {
             let mut operation = Operation::get(path.clone());
-            operation
-                .query
-                .insert("page_size".into(), vec!["100".into()]);
+            operation.query.insert(
+                "page_size".into(),
+                vec![self.bounds.property_page_size.to_string()],
+            );
             if let Some(cursor) = &cursor {
                 operation
                     .query
@@ -837,7 +913,11 @@ impl Collector<'_> {
                 .pointer("/property_item/next_url")
                 .or_else(|| value.get("next_url"))
                 .and_then(Value::as_str)
-                && !trusted_followup(&self.connection.base, &path, next_url)
+                && !(if self.cursor_commitments {
+                    trusted_v1_followup(&self.connection.base, &path, next_url)
+                } else {
+                    trusted_followup(&self.connection.base, &path, next_url)
+                })
             {
                 self.limit("untrusted_followup_url", "Property response supplied an untrusted follow-up URL; it was not followed or retained", vec![self.receipt_id(result.receipt)]);
                 return Ok(());
@@ -939,6 +1019,26 @@ fn trusted_followup(base: &Url, expected_path: &str, value: &str) -> bool {
             .all(|(key, _)| matches!(key.as_ref(), "start_cursor" | "page_size"))
 }
 
+fn trusted_v1_followup(base: &Url, expected_path: &str, value: &str) -> bool {
+    if trusted_followup(base, expected_path, value) {
+        return true;
+    }
+    let segments: Vec<_> = expected_path.split('/').collect();
+    let ["", "v1", "pages", page, "properties", property] = segments.as_slice() else {
+        return false;
+    };
+    let Ok(page_id) = uuid::Uuid::parse_str(page) else {
+        return false;
+    };
+    if page_id.hyphenated().to_string() != *page || !valid_property_id(property) {
+        return false;
+    }
+    // Notion spells this same page UUID without hyphens in property next_url.
+    // Only inspect that metadata. Actual reads keep the admitted canonical path.
+    let compact_path = format!("/v1/pages/{}/properties/{property}", page_id.simple());
+    trusted_followup(base, &compact_path, value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -979,14 +1079,28 @@ mod tests {
 
     impl Server {
         fn new(responses: Vec<(u16, Value)>) -> Self {
+            Self::with_headers(
+                responses
+                    .into_iter()
+                    .map(|(status, body)| (status, body, String::new()))
+                    .collect(),
+            )
+        }
+
+        fn with_headers(responses: Vec<(u16, Value, String)>) -> Self {
+            Self::with_headers_from(|_| responses)
+        }
+
+        fn with_headers_from(responses: impl FnOnce(&Url) -> Vec<(u16, Value, String)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let responses = responses(&base);
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             let handle = std::thread::spawn(move || {
                 let mut observed = vec![];
-                for (status, value) in responses {
+                for (status, value, extra_headers) in responses {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     let mut stream = loop {
                         match listener.accept() {
@@ -1044,7 +1158,7 @@ mod tests {
                     };
                     observed.push((target, body));
                     let response = serde_json::to_vec(&value).unwrap();
-                    write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
+                    write!(stream, "HTTP/1.1 {status} Test\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
                     stream.write_all(&response).unwrap();
                 }
                 observed
@@ -1183,6 +1297,258 @@ mod tests {
     }
 
     #[test]
+    fn v1_capture_commits_row_body_and_property_query_cursors_without_changing_equal_ids() {
+        let mut first_title = title();
+        first_title["has_more"] = json!(true);
+        first_title["next_cursor"] = json!(SECOND);
+        let mut server = Server::new(vec![
+            (200, schema()),
+            (200, rows(vec![row(FIRST)], Some(FIRST))),
+            (200, first_title),
+            (200, title()),
+            (200, rows(vec![row(SECOND)], None)),
+            (200, title()),
+            (200, schema()),
+            (200, row(FIRST)),
+            (200, row(SECOND)),
+        ]);
+        let output = Temp::new();
+        let capture = capture_notion_with_profile(
+            request(&output),
+            &connection(&server),
+            uncede_artifact::BehaviorProfile::RefListV1,
+        )
+        .unwrap();
+        let requests = server.finish();
+        assert_eq!(requests.len(), 9);
+        assert_eq!(requests[4].1["start_cursor"], FIRST);
+        assert!(requests[3].0.contains(&format!("start_cursor={SECOND}")));
+        let row_hash = format!("sha256:{}", uncede_artifact::Digest::of(FIRST.as_bytes()));
+        let property_hash = format!("sha256:{}", uncede_artifact::Digest::of(SECOND.as_bytes()));
+        let observations = &capture.manifest.observations;
+        let body: Value = capture
+            .store
+            .read_json(&observations[1].response.body)
+            .unwrap();
+        assert_eq!(body["next_cursor"], row_hash);
+        assert_eq!(body["results"][0]["id"], FIRST);
+        assert_eq!(
+            observations[4].request.body.as_ref().unwrap()["start_cursor"],
+            row_hash
+        );
+        let body: Value = capture
+            .store
+            .read_json(&observations[2].response.body)
+            .unwrap();
+        assert_eq!(body["next_cursor"], property_hash);
+        assert_eq!(
+            observations[3].request.query["start_cursor"],
+            vec![property_hash]
+        );
+        for receipt in observations.iter().filter(|r| r.enumeration.is_some()) {
+            assert!(
+                receipt
+                    .transformations
+                    .iter()
+                    .any(|t| t.contains("sha256 commitments"))
+            );
+        }
+        assert!(capture.manifest.limits.is_empty());
+        crate::open_capture(&output.0).unwrap();
+    }
+
+    #[test]
+    fn v1_capture_redacts_embedded_cursor_headers_and_preserves_legacy_bytes_and_equal_ids() {
+        use uncede_artifact::BehaviorProfile;
+        for profile in [BehaviorProfile::LegacyV0, BehaviorProfile::RefListV1] {
+            let header = |cursor| format!("x-request-id: continuation={cursor}; end\r\n");
+            let mut first_title = title();
+            first_title["has_more"] = json!(true);
+            first_title["next_cursor"] = json!(SECOND);
+            let mut server = Server::with_headers(vec![
+                (200, schema(), String::new()),
+                (200, rows(vec![row(FIRST)], Some(FIRST)), header(FIRST)),
+                (200, first_title, header(SECOND)),
+                (200, title(), header(SECOND)),
+                (200, rows(vec![row(SECOND)], None), header(FIRST)),
+                (200, title(), String::new()),
+                (200, schema(), String::new()),
+                (200, row(FIRST), String::new()),
+                (200, row(SECOND), String::new()),
+            ]);
+            let output = Temp::new();
+            let capture =
+                capture_notion_with_profile(request(&output), &connection(&server), profile)
+                    .unwrap();
+            let requests = server.finish();
+            assert_eq!(requests.len(), 9);
+            assert_eq!(requests[4].1["start_cursor"], FIRST);
+            assert!(requests[3].0.contains(&format!("start_cursor={SECOND}")));
+            for (index, cursor) in [(1, FIRST), (2, SECOND), (3, SECOND), (4, FIRST)] {
+                let receipt = &capture.manifest.observations[index];
+                assert_eq!(
+                    receipt.response.headers["x-request-id"],
+                    format!(
+                        "continuation={}; end",
+                        if profile.is_legacy() {
+                            cursor
+                        } else {
+                            REDACTED
+                        }
+                    )
+                );
+                assert_eq!(
+                    receipt
+                        .transformations
+                        .iter()
+                        .any(|t| t.contains("continuation metadata from a response header")),
+                    !profile.is_legacy()
+                );
+            }
+            let body: Value = capture
+                .store
+                .read_json(&capture.manifest.observations[1].response.body)
+                .unwrap();
+            assert_eq!(body["results"][0]["id"], FIRST);
+            let body: Value = capture
+                .store
+                .read_json(&capture.manifest.observations[4].response.body)
+                .unwrap();
+            assert_eq!(body["results"][0]["id"], SECOND);
+            if profile.is_legacy() {
+                let mut expected = rows(vec![row(FIRST)], Some(FIRST));
+                expected["next_cursor"] = json!(REDACTED);
+                assert_eq!(
+                    capture
+                        .store
+                        .read(&capture.manifest.observations[1].response.body)
+                        .unwrap(),
+                    serde_json::to_vec(&expected).unwrap()
+                );
+                assert_eq!(
+                    capture.manifest.observations[4]
+                        .request
+                        .body
+                        .as_ref()
+                        .unwrap()["start_cursor"],
+                    REDACTED
+                );
+                assert_eq!(
+                    capture.manifest.observations[3].request.query["start_cursor"],
+                    vec![REDACTED.to_string()]
+                );
+            }
+            assert!(capture.manifest.limits.is_empty());
+        }
+    }
+
+    #[test]
+    fn v1_property_get_metadata_redaction_is_profile_scoped_and_preserves_equal_target_ids() {
+        use crate::{
+            source_journal::SourceJournal,
+            write_transport::{ApiReceipt, WriteTransport},
+        };
+        use uncede_artifact::{BehaviorProfile, RecordRef};
+        for profile in [BehaviorProfile::LegacyV0, BehaviorProfile::RefListV1] {
+            for failed in [false, true] {
+                let page = |id, more| json!({"object":"list","results":[{"object":"property_item","id":"relP","type":"relation","relation":{"id":id}}],"has_more":more,"next_cursor":if more {Some(FIRST)} else {None::<&str>}});
+                let first = page(FIRST, true);
+                let last = if failed {
+                    json!({"object":"error","message":format!("Rejected continuation={FIRST}; end")})
+                } else {
+                    page(SECOND, false)
+                };
+                let header = format!("x-request-id: continuation={FIRST}; end\r\n");
+                let mut server = Server::with_headers(vec![
+                    (200, first.clone(), header.clone()),
+                    (if failed { 400 } else { 200 }, last.clone(), header),
+                ]);
+                let output = Temp::new();
+                let journal = SourceJournal::open(&output.0).unwrap();
+                let store = ObjectStore::new(&output.0);
+                let connection = connection(&server);
+                let mut http = WriteTransport::new(
+                    &connection,
+                    request(&output).bounds,
+                    store.clone(),
+                    &EvidenceOrigin::Synthetic,
+                )
+                .unwrap();
+                if !profile.is_legacy() {
+                    http = http.with_profile(profile);
+                }
+                let result = crate::source_property::query(
+                    &mut http,
+                    &journal,
+                    &RecordRef {
+                        data_source: SOURCE.into(),
+                        id: FIRST.into(),
+                    },
+                    "relP",
+                    true,
+                );
+                if failed {
+                    assert!(result.is_err());
+                } else {
+                    let reads = result.unwrap();
+                    assert_eq!(reads.len(), 2);
+                    assert_eq!(
+                        crate::source_property::relation_payload(&store, &reads, "relP").unwrap(),
+                        json!({"relation":[{"id":FIRST},{"id":SECOND}]})
+                    );
+                }
+                let requests = server.finish();
+                assert_eq!(requests.len(), 2);
+                assert!(requests[1].0.contains(&format!("start_cursor={FIRST}")));
+                let receipts: Vec<ApiReceipt> = journal
+                    .receipts_since(0)
+                    .unwrap()
+                    .iter()
+                    .map(|digest| store.read_json(digest).unwrap())
+                    .collect();
+                assert_eq!(receipts.len(), 2);
+                for receipt in &receipts {
+                    assert_eq!(receipt.request.method, "GET");
+                    assert_eq!(
+                        receipt.response.headers["x-request-id"],
+                        format!(
+                            "continuation={}; end",
+                            if profile.is_legacy() { FIRST } else { REDACTED }
+                        )
+                    );
+                    assert_eq!(
+                        receipt
+                            .transformations
+                            .iter()
+                            .any(|t| t.contains("continuation metadata from a response header")),
+                        !profile.is_legacy()
+                    );
+                }
+                let commitment =
+                    format!("sha256:{}", uncede_artifact::Digest::of(FIRST.as_bytes()));
+                assert_eq!(
+                    receipts[1].request.query["start_cursor"],
+                    vec![commitment.clone()]
+                );
+                let mut expected = first;
+                expected["next_cursor"] = json!(commitment);
+                assert_eq!(
+                    store.read(&receipts[0].response.body).unwrap(),
+                    serde_json::to_vec(&expected).unwrap()
+                );
+                let mut expected = last;
+                if failed && !profile.is_legacy() {
+                    expected["message"] = json!("Rejected continuation=[REDACTED]; end");
+                }
+                assert_eq!(
+                    store.read(&receipts[1].response.body).unwrap(),
+                    serde_json::to_vec(&expected).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn http_capped_query_is_partial_even_with_terminal_pagination() {
         let mut capped = rows(vec![], None);
         capped["request_status"] =
@@ -1225,6 +1591,148 @@ mod tests {
                 String::from_utf8(capture.store.read(&receipt.response.body).unwrap()).unwrap();
             assert!(!body.contains("evil.invalid"));
             assert!(!body.contains("opaque-followup"));
+        }
+    }
+
+    #[test]
+    fn v1_property_followup_accepts_the_same_compact_uuid_without_following_it() {
+        use uncede_artifact::BehaviorProfile;
+        for profile in [BehaviorProfile::LegacyV0, BehaviorProfile::RefListV1] {
+            for fault in [
+                "healthy",
+                "wrong_page",
+                "wrong_property",
+                "wrong_origin",
+                "userinfo",
+                "fragment",
+                "unknown_query",
+            ] {
+                let allowed = !profile.is_legacy() && fault == "healthy";
+                let property = "D%5DHC";
+                let cursor = "native-property-continuation";
+                let targets: Vec<Value> = (1..=26)
+                    .map(|n| json!({"id":format!("50000000-0000-4000-8000-{n:012}")}))
+                    .collect();
+                let mut schema = schema();
+                schema["properties"]["People"] = json!({"id":property,"name":"People","type":"relation","relation":{"data_source_id":SOURCE}});
+                let mut row = row(FIRST);
+                row["properties"]["People"] = json!({"id":property,"type":"relation","relation":targets[..25],"has_more":true});
+                let relation = |items: &[Value], next_url: Option<String>, more| json!({"object":"list","type":"property_item","results":items.iter().map(|target| json!({"object":"property_item","id":property,"type":"relation","relation":target})).collect::<Vec<_>>(),"has_more":more,"next_cursor":if more {Some(cursor)} else {None},"property_item":{"id":property,"type":"relation","relation":{},"next_url":next_url}});
+                let mut server = Server::with_headers_from(|base| {
+                    let page = if fault == "wrong_page" { SECOND } else { FIRST };
+                    let page = uuid::Uuid::parse_str(page).unwrap().simple().to_string();
+                    let selected_property = if fault == "wrong_property" {
+                        "other"
+                    } else {
+                        property
+                    };
+                    let mut followup = base
+                        .join(&format!("/v1/pages/{page}/properties/{selected_property}"))
+                        .unwrap();
+                    followup.set_query(Some(&format!("start_cursor={cursor}&page_size=25")));
+                    match fault {
+                        "wrong_origin" => followup.set_port(Some(1)).unwrap(),
+                        "userinfo" => followup.set_username("unexpected").unwrap(),
+                        "fragment" => followup.set_fragment(Some("unexpected")),
+                        "unknown_query" => followup.set_query(Some(&format!(
+                            "start_cursor={cursor}&page_size=25&unexpected=1"
+                        ))),
+                        _ => (),
+                    }
+                    let mut responses = vec![
+                        (200, schema.clone(), String::new()),
+                        (200, rows(vec![row.clone()], None), String::new()),
+                        (200, title(), String::new()),
+                        (
+                            200,
+                            relation(&targets[..25], Some(followup.to_string()), true),
+                            String::new(),
+                        ),
+                    ];
+                    if allowed {
+                        responses.push((200, relation(&targets[25..], None, false), String::new()));
+                    }
+                    responses.extend([
+                        (200, schema.clone(), String::new()),
+                        (200, row.clone(), String::new()),
+                    ]);
+                    responses
+                });
+                let output = Temp::new();
+                let mut input = request(&output);
+                input.bounds.property_page_size = 25;
+                let capture =
+                    capture_notion_with_profile(input, &connection(&server), profile).unwrap();
+                let requests = server.finish();
+                assert_eq!(
+                    requests.len(),
+                    if allowed { 7 } else { 6 },
+                    "{profile:?}/{fault}"
+                );
+                assert_eq!(
+                    capture
+                        .manifest
+                        .limits
+                        .iter()
+                        .any(|limit| limit.code == "untrusted_followup_url"),
+                    !allowed,
+                    "{profile:?}/{fault}"
+                );
+                if allowed {
+                    assert!(
+                        capture.manifest.limits.is_empty(),
+                        "{:?}",
+                        capture.manifest.limits
+                    );
+                    // Follow the admitted canonical request path and native cursor,
+                    // rather than requesting the service-provided next_url.
+                    assert_eq!(
+                        requests[4].0,
+                        format!(
+                            "/v1/pages/{FIRST}/properties/{property}?page_size=25&start_cursor={cursor}"
+                        )
+                    );
+                    let first = &capture.manifest.observations[3];
+                    let last = &capture.manifest.observations[4];
+                    assert_eq!(
+                        first.enumeration.as_ref().unwrap().next_receipt.as_deref(),
+                        Some(last.id.as_str())
+                    );
+                    assert!(!last.enumeration.as_ref().unwrap().has_more);
+                    assert_eq!(
+                        capture
+                            .store
+                            .read_json::<Value>(&first.response.body)
+                            .unwrap()["results"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        25
+                    );
+                    assert_eq!(
+                        capture
+                            .store
+                            .read_json::<Value>(&last.response.body)
+                            .unwrap()["results"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        1
+                    );
+                    assert_eq!(
+                        last.request.query["start_cursor"],
+                        vec![format!(
+                            "sha256:{}",
+                            uncede_artifact::Digest::of(cursor.as_bytes())
+                        )]
+                    );
+                }
+                for receipt in &capture.manifest.observations {
+                    let raw = capture.store.read(&receipt.response.body).unwrap();
+                    assert!(!String::from_utf8(raw).unwrap().contains(cursor));
+                }
+                crate::open_capture(&output.0).unwrap();
+            }
         }
     }
 
@@ -1278,6 +1786,177 @@ mod tests {
                 .iter()
                 .any(|limit| limit.code == "read_failed")
         );
+    }
+
+    #[test]
+    fn v1_capture_retry_budget_uses_original_header_while_retained_cursor_echo_is_redacted() {
+        use uncede_artifact::BehaviorProfile;
+        for profile in [BehaviorProfile::LegacyV0, BehaviorProfile::RefListV1] {
+            let mut first_title = title();
+            first_title["has_more"] = json!(true);
+            first_title["next_cursor"] = json!("1");
+            let mut server = Server::with_headers(vec![
+                (200, schema(), String::new()),
+                (200, rows(vec![row(FIRST)], None), String::new()),
+                (200, first_title, String::new()),
+                (
+                    429,
+                    json!({"object":"error","message":"wait for cursor=1"}),
+                    "retry-after: 10\r\n".into(),
+                ),
+                // A premature one-second retry would reach this successful tail.
+                (200, title(), String::new()),
+                (200, schema(), String::new()),
+                (200, row(FIRST), String::new()),
+            ]);
+            let output = Temp::new();
+            let mut input = request(&output);
+            input.bounds.max_elapsed = Duration::from_secs(5);
+            input.bounds.request_timeout = Duration::from_secs(1);
+            input.bounds.max_attempts = 2;
+            let connection = connection(&server);
+            let capture = if profile.is_legacy() {
+                capture_notion(input, &connection)
+            } else {
+                capture_notion_with_profile(input, &connection, profile)
+            }
+            .unwrap();
+            let requests = server.finish();
+            assert_eq!(
+                requests.len(),
+                4,
+                "{profile:?}: retry must not reach the upstream tail"
+            );
+            assert!(requests[3].0.contains("start_cursor=1"));
+            assert!(
+                capture
+                    .manifest
+                    .limits
+                    .iter()
+                    .any(|limit| limit.code == "retry_elapsed_budget")
+            );
+            let receipt = capture.manifest.observations.last().unwrap();
+            assert_eq!(receipt.response.status, 429);
+            assert_eq!(
+                receipt.response.headers["retry-after"],
+                if profile.is_legacy() {
+                    "10"
+                } else {
+                    "[REDACTED]0"
+                }
+            );
+            assert_eq!(
+                receipt.request.query["start_cursor"],
+                vec![if profile.is_legacy() {
+                    REDACTED.into()
+                } else {
+                    format!("sha256:{}", uncede_artifact::Digest::of(b"1"))
+                }]
+            );
+            let body: Value = capture.store.read_json(&receipt.response.body).unwrap();
+            assert_eq!(body["message"], "wait for cursor=[REDACTED]");
+            assert_eq!(
+                receipt
+                    .transformations
+                    .iter()
+                    .any(|t| t.contains("continuation metadata from a response header")),
+                !profile.is_legacy()
+            );
+        }
+    }
+
+    #[test]
+    fn v1_property_get_retry_budget_uses_original_header_while_retained_cursor_echo_is_redacted() {
+        use crate::{
+            source_journal::SourceJournal,
+            write_transport::{ApiReceipt, WriteTransport},
+        };
+        use uncede_artifact::{BehaviorProfile, RecordRef};
+        for profile in [BehaviorProfile::LegacyV0, BehaviorProfile::RefListV1] {
+            let page = |more| json!({"object":"list","results":[{"object":"property_item","id":"relP","type":"relation","relation":{"id":FIRST}}],"has_more":more,"next_cursor":if more {json!("1")} else {Value::Null}});
+            let mut server = Server::with_headers(vec![
+                (200, page(true), String::new()),
+                (
+                    429,
+                    json!({"object":"error","message":"wait for cursor=1"}),
+                    "retry-after: 10\r\n".into(),
+                ),
+                (200, page(false), String::new()),
+            ]);
+            let output = Temp::new();
+            let journal = SourceJournal::open(&output.0).unwrap();
+            let store = ObjectStore::new(&output.0);
+            let connection = connection(&server);
+            let mut bounds = request(&output).bounds;
+            bounds.max_elapsed = Duration::from_secs(5);
+            bounds.request_timeout = Duration::from_secs(1);
+            bounds.max_attempts = 2;
+            let mut http = WriteTransport::new(
+                &connection,
+                bounds,
+                store.clone(),
+                &EvidenceOrigin::Synthetic,
+            )
+            .unwrap();
+            if !profile.is_legacy() {
+                http = http.with_profile(profile);
+            }
+            let result = crate::source_property::query(
+                &mut http,
+                &journal,
+                &RecordRef {
+                    data_source: SOURCE.into(),
+                    id: FIRST.into(),
+                },
+                "relP",
+                true,
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("retry delay exceeds remaining budget")
+            );
+            let requests = server.finish();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].0.contains("start_cursor=1"));
+            let receipts: Vec<ApiReceipt> = journal
+                .receipts_since(0)
+                .unwrap()
+                .iter()
+                .map(|key| store.read_json(key).unwrap())
+                .collect();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(receipts[1].response.status, 429);
+            assert_eq!(
+                receipts[1].response.headers["retry-after"],
+                if profile.is_legacy() {
+                    "10"
+                } else {
+                    "[REDACTED]0"
+                }
+            );
+            assert_eq!(
+                receipts[1].request.query["start_cursor"],
+                vec![format!("sha256:{}", uncede_artifact::Digest::of(b"1"))]
+            );
+            let body: Value = store.read_json(&receipts[1].response.body).unwrap();
+            assert_eq!(
+                body["message"],
+                if profile.is_legacy() {
+                    "wait for cursor=1"
+                } else {
+                    "wait for cursor=[REDACTED]"
+                }
+            );
+            assert_eq!(
+                receipts[1]
+                    .transformations
+                    .iter()
+                    .any(|t| t.contains("continuation metadata from a response header")),
+                !profile.is_legacy()
+            );
+        }
     }
 
     #[test]

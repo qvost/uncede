@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 use uncede_artifact::{CaptureLimit, CaptureManifest, DestinationIdentity, Digest, EvidenceOrigin};
-use uncede_capture::{ProvisionedFixture, RecordedSourceTraces};
+use uncede_capture::{ProvisionedFixture, ProvisionedNativeFixture, RecordedSourceTraces};
 use uncede_check::EvaluatedCandidate;
 use uncede_migrate::Assessment;
 
@@ -22,6 +22,11 @@ pub(crate) enum Output<'a> {
     },
     NotionSetup {
         fixture: &'a ProvisionedFixture,
+        directory: &'a Path,
+        preservation: &'static str,
+    },
+    NotionNativeSetup {
+        fixture: &'a ProvisionedNativeFixture,
         directory: &'a Path,
         preservation: &'static str,
     },

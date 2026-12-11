@@ -7,6 +7,16 @@ use uncede_artifact::*;
 #[path = "source_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "source_capture_v1_tests.rs"]
+mod capture_tests;
+
+#[path = "source_trace_v1.rs"]
+mod trace_v1;
+
+#[path = "source_capture_v1.rs"]
+mod capture_v1;
+
 #[derive(Clone, Debug)]
 pub(crate) enum SourceValue {
     Scalar(Value),
@@ -52,6 +62,14 @@ pub(crate) struct SourceData {
 
 impl SourceData {
     pub fn read(store: &ObjectStore, capture: &Digest) -> Result<Self> {
+        Self::read_with_profile(store, capture, BehaviorProfile::LegacyV0)
+    }
+
+    pub fn read_with_profile(
+        store: &ObjectStore,
+        capture: &Digest,
+        profile: BehaviorProfile,
+    ) -> Result<Self> {
         let manifest: CaptureManifest = store.read_json(capture)?;
         manifest.validate(store)?;
         let mut source = Self {
@@ -136,7 +154,16 @@ impl SourceData {
             }
             if !schemas.iter().any(|r| matches!(&r.kind, ObservationKind::Schema { phase, .. } if phase == "after" || phase == "final")) { table.gaps.push("source schema recheck was not observed".into()); }
             let receipts: Vec<_> = source.manifest.observations.iter().filter(|r| matches!(&r.kind, ObservationKind::Rows { data_source } if data_source == table_id) && (200..300).contains(&r.response.status)).collect();
-            table.enumeration_complete = complete_enumeration(&receipts, &bodies);
+            table.enumeration_complete = if profile.is_legacy() {
+                complete_enumeration(&receipts, &bodies)
+            } else {
+                capture_v1::complete(
+                    &receipts,
+                    &bodies,
+                    &source.manifest.api_version,
+                    &table.properties,
+                )
+            };
             if !table.enumeration_complete {
                 table
                     .gaps
@@ -248,7 +275,15 @@ impl SourceData {
                     .unwrap_or_default()
             });
             let body = &bodies[&receipts[0].id];
-            let field = if body.get("object").and_then(Value::as_str) == Some("list") {
+            let field = if !profile.is_legacy()
+                && !capture_v1::complete(
+                    &receipts,
+                    &bodies,
+                    &source.manifest.api_version,
+                    &table.properties,
+                ) {
+                gap("property request identity or continuation chain is unestablished")
+            } else if body.get("object").and_then(Value::as_str) == Some("list") {
                 let complete = if receipts.len() == 1 && receipts[0].enumeration.is_none() {
                     body.get("has_more").and_then(Value::as_bool) == Some(false)
                 } else {
@@ -313,7 +348,13 @@ impl SourceData {
                             return false;
                         };
                         match inline.value.as_ref() {
-                            Some(SourceValue::References(targets)) => targets != complete,
+                            Some(SourceValue::References(targets)) => match profile {
+                                BehaviorProfile::LegacyV0 => targets != complete,
+                                BehaviorProfile::RefListV1 => {
+                                    targets.iter().collect::<BTreeSet<_>>()
+                                        != complete.iter().collect::<BTreeSet<_>>()
+                                }
+                            },
                             _ => inline
                                 .partial_reference_members
                                 .as_ref()
@@ -715,11 +756,23 @@ fn edit_matches(edit: &Edit, value: &SourceValue) -> bool {
             Some(target) => observed == std::slice::from_ref(target),
             None => observed.is_empty(),
         },
+        (Edit::SetReferences { targets, .. }, SourceValue::References(observed)) => {
+            let expected: BTreeSet<_> = targets.iter().collect();
+            let actual: BTreeSet<_> = observed.iter().collect();
+            targets.len() <= crate::references::MAX_TARGETS
+                && expected.len() == targets.len()
+                && actual.len() == observed.len()
+                && expected == actual
+        }
         _ => false,
     }
 }
 
-fn request_edit_value(body: &Value, schema: &SourceProperty) -> Result<SourceValue> {
+fn request_edit_value(
+    body: &Value,
+    schema: &SourceProperty,
+    profile: BehaviorProfile,
+) -> Result<SourceValue> {
     let object = body
         .as_object()
         .context("edit property request must be an object")?;
@@ -812,12 +865,34 @@ fn request_edit_value(body: &Value, schema: &SourceProperty) -> Result<SourceVal
                 });
             }
             ensure!(
-                targets.len() <= 1,
-                "relation edit exceeds the admitted single-target family"
+                targets.len()
+                    <= if profile.is_legacy() {
+                        1
+                    } else {
+                        crate::references::MAX_TARGETS
+                    },
+                "relation edit exceeds the declared target family"
+            );
+            let distinct: BTreeSet<_> = targets.iter().collect();
+            ensure!(
+                distinct.len() == targets.len(),
+                "relation edit repeats a target identity"
             );
             Ok(SourceValue::References(targets))
         }
         _ => bail!("edit request is outside the admitted property family"),
+    }
+}
+
+pub(crate) fn native_trace_queries_with_profile(
+    store: &ObjectStore,
+    source: &SourceData,
+    trace: &SourceTraceEvidence,
+    profile: BehaviorProfile,
+) -> Result<Vec<SourceValue>> {
+    match profile {
+        BehaviorProfile::LegacyV0 => native_trace_queries(store, source, trace),
+        BehaviorProfile::RefListV1 => trace_v1::queries(store, source, trace),
     }
 }
 
@@ -960,6 +1035,9 @@ pub(crate) fn native_trace_queries(
                     }
                     | Edit::SetReference {
                         record, property, ..
+                    }
+                    | Edit::SetReferences {
+                        record, property, ..
                     } => (record, property),
                 };
                 let table = admitted_record(source, record)?;
@@ -988,6 +1066,9 @@ pub(crate) fn native_trace_queries(
                         ),
                         "scalar edit is outside the supported family"
                     ),
+                    Edit::SetReferences { .. } => {
+                        bail!("multi-target edits require the declared v1 behavior profile")
+                    }
                 }
                 ensure!(
                     receipt.request.method == "PATCH"
@@ -1030,7 +1111,10 @@ pub(crate) fn native_trace_queries(
                     "native edit request updates a different or ambiguous property"
                 );
                 ensure!(
-                    edit_matches(edit, &request_edit_value(requested, schema)?),
+                    edit_matches(
+                        edit,
+                        &request_edit_value(requested, schema, BehaviorProfile::LegacyV0)?
+                    ),
                     "native request payload differs from the declared edit"
                 );
                 let actual: Vec<_> = body

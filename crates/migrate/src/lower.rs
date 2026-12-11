@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uncede_artifact::{
-    BehaviorContract, CaptureManifest, Digest, Disposition, Edit, ObjectStore, ObservationKind,
-    PropertyMapping, Query, RowMapping, Scenario, TableMapping, TraceStep,
+    BehaviorContract, BehaviorProfile, CaptureManifest, Digest, Disposition, Edit, ObjectStore,
+    ObservationKind, PropertyMapping, Query, RowMapping, Scenario, TableMapping, TraceStep,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -14,6 +14,8 @@ pub struct Plan {
     pub format_version: u32,
     pub capture: Digest,
     pub contract: Digest,
+    #[serde(default, skip_serializing_if = "BehaviorProfile::is_legacy")]
+    pub behavior_profile: BehaviorProfile,
     pub compiler: String,
     pub rules: String,
     #[serde(default, skip_serializing_if = "DestinationRowOrder::is_default")]
@@ -59,7 +61,18 @@ pub enum ColumnKind {
     Numeric,
     Bool,
     Reference { table: String },
+    ReferenceList { table: String },
     Double { operand: String },
+}
+
+impl ColumnKind {
+    pub(crate) fn reference_default(&self) -> Option<Value> {
+        match self {
+            Self::Reference { .. } => Some(json!(0)),
+            Self::ReferenceList { .. } => Some(Value::Null),
+            _ => None,
+        }
+    }
 }
 
 impl Column {
@@ -69,6 +82,7 @@ impl Column {
             ColumnKind::Numeric => ("Numeric".to_owned(), String::new()),
             ColumnKind::Bool => ("Bool".to_owned(), String::new()),
             ColumnKind::Reference { table } => (format!("Ref:{table}"), String::new()),
+            ColumnKind::ReferenceList { table } => (format!("RefList:{table}"), String::new()),
             ColumnKind::Double { operand } => ("Numeric".to_owned(), format!("${operand} * 2")),
         };
         json!({"id":self.id,"label":self.label,"type":kind,
@@ -130,6 +144,11 @@ fn required_property(contract: &BehaviorContract, table: &str, property: &str) -
                         ..
                     }
                     | Edit::SetReference {
+                        record,
+                        property: p,
+                        ..
+                    }
+                    | Edit::SetReferences {
                         record,
                         property: p,
                         ..
@@ -308,6 +327,71 @@ fn complete_series(
         }
     }
     Ok(gaps)
+}
+
+/// Orders v1 row creation after every target row used by a non-empty RefList.
+pub(crate) fn reference_insert_order(tables: &[PlannedTable]) -> Result<Vec<usize>> {
+    let table_indexes: BTreeMap<_, _> = tables
+        .iter()
+        .enumerate()
+        .map(|(index, table)| (table.mapping.destination_table.as_str(), index))
+        .collect();
+    ensure!(
+        table_indexes.len() == tables.len(),
+        "duplicate destination table identity in reference plan"
+    );
+
+    let mut dependents = vec![BTreeSet::new(); tables.len()];
+    let mut dependency_counts = vec![0; tables.len()];
+    for (source_index, source) in tables.iter().enumerate() {
+        for column in &source.columns {
+            let ColumnKind::ReferenceList { table: target } = &column.kind else {
+                continue;
+            };
+            let has_targets = source.rows.iter().any(|row| {
+                row.references
+                    .get(&column.id)
+                    .is_some_and(|value| match value.as_array() {
+                        Some(items) if items.first().and_then(Value::as_str) == Some("L") => {
+                            items.len() > 1
+                        }
+                        Some(_) => true,
+                        None => !value.is_null(),
+                    })
+            });
+            if !has_targets {
+                continue;
+            }
+            let target_index = *table_indexes
+                .get(target.as_str())
+                .with_context(|| format!("RefList target table {target} is absent from plan"))?;
+            if dependents[target_index].insert(source_index) {
+                dependency_counts[source_index] += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<_> = dependency_counts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, count)| (*count == 0).then_some(index))
+        .collect();
+    let mut order = Vec::with_capacity(tables.len());
+    while let Some(index) = ready.iter().next().copied() {
+        ready.remove(&index);
+        order.push(index);
+        for dependent in &dependents[index] {
+            dependency_counts[*dependent] -= 1;
+            if dependency_counts[*dependent] == 0 {
+                ready.insert(*dependent);
+            }
+        }
+    }
+    ensure!(
+        order.len() == tables.len(),
+        "v1 RefList target dependencies contain a cycle; safe row insertion order is unavailable"
+    );
+    Ok(order)
 }
 
 fn decode(store: &ObjectStore, capture: &CaptureManifest) -> Result<DecodedCapture> {
@@ -544,12 +628,12 @@ pub fn lower(
     store: &ObjectStore,
     capture_ref: Digest,
     contract_ref: Digest,
+    contract: &BehaviorContract,
     materialize: bool,
     destination_row_order: DestinationRowOrder,
 ) -> Result<Plan> {
     let capture: CaptureManifest = store.read_json(&capture_ref)?;
     capture.validate(store)?;
-    let contract: BehaviorContract = store.read_json(&contract_ref)?;
     ensure!(
         contract.capture == capture_ref && contract.format_version == 1,
         "contract does not bind this capture"
@@ -561,6 +645,7 @@ pub fn lower(
         format_version: 1,
         capture: capture_ref,
         contract: contract_ref,
+        behavior_profile: contract.behavior_profile,
         compiler: format!(
             "{}:executable:{}:source:{}",
             env!("CARGO_PKG_VERSION"),
@@ -687,20 +772,61 @@ pub fn lower(
                                 &property.id,
                                 raw,
                             )?;
-                            ensure!(targets.len() <= 1, "multi-reference relation is outside v0");
-                            let target_row = match targets.first() {
-                                Some(id) => *row_ids
-                                    .get(&(target.to_owned(), id.clone()))
-                                    .context("relation target is unobserved or inaccessible")?,
-                                None => 0,
+                            let value = match contract.behavior_profile {
+                                BehaviorProfile::LegacyV0 => {
+                                    ensure!(
+                                        targets.len() <= 1,
+                                        "multi-reference relation is outside v0"
+                                    );
+                                    json!(match targets.first() {
+                                        Some(id) =>
+                                            *row_ids.get(&(target.to_owned(), id.clone())).context(
+                                                "relation target is unobserved or inaccessible"
+                                            )?,
+                                        None => 0,
+                                    })
+                                }
+                                BehaviorProfile::RefListV1 => {
+                                    ensure!(
+                                        targets.len() <= 100,
+                                        "relation exceeds the declared 100-target membership bound"
+                                    );
+                                    let distinct: BTreeSet<_> = targets.iter().collect();
+                                    ensure!(
+                                        distinct.len() == targets.len(),
+                                        "duplicate relation identity"
+                                    );
+                                    let mut rows =
+                                        targets
+                                            .iter()
+                                            .map(|id| {
+                                                row_ids
+                                        .get(&(target.to_owned(), id.clone())).copied()
+                                        .context("relation target is unobserved or inaccessible")
+                                            })
+                                            .collect::<Result<Vec<_>>>()?;
+                                    rows.sort_unstable();
+                                    if rows.is_empty() {
+                                        Value::Null
+                                    } else {
+                                        let mut encoded = vec![json!("L")];
+                                        encoded.extend(rows.into_iter().map(Value::from));
+                                        Value::Array(encoded)
+                                    }
+                                }
                             };
                             references
                                 .get_mut(id)
                                 .unwrap()
-                                .insert(column.clone(), json!(target_row));
+                                .insert(column.clone(), value);
                         }
-                        ColumnKind::Reference {
-                            table: target_table.clone(),
+                        match contract.behavior_profile {
+                            BehaviorProfile::LegacyV0 => ColumnKind::Reference {
+                                table: target_table.clone(),
+                            },
+                            BehaviorProfile::RefListV1 => ColumnKind::ReferenceList {
+                                table: target_table.clone(),
+                            },
                         }
                     }
                     "formula" => {
@@ -791,7 +917,7 @@ pub fn lower(
                 Err(error) => {
                     let reason = format!("{} / {}: {error}", source.id, property.id);
                     plan.disclosures.push(reason.clone());
-                    if required_property(&contract, &source.id, &property.id) {
+                    if required_property(contract, &source.id, &property.id) {
                         plan.blockers.push(reason.clone());
                     }
                     disposition = Disposition::Omitted { reason };
@@ -818,6 +944,11 @@ pub fn lower(
             });
         }
         plan.tables.push(table);
+    }
+    if plan.behavior_profile == BehaviorProfile::RefListV1
+        && let Err(error) = reference_insert_order(&plan.tables)
+    {
+        plan.blockers.push(error.to_string());
     }
     Ok(plan)
 }

@@ -1,11 +1,12 @@
 //! Native source observations from an explicitly disposable, exclusively owned fixture.
 //! This module collects responses. It does not evaluate formulas or supply answers.
 
+use crate::native_fixture::{ProvisionedNativeFixture, load_native_fixture};
 use crate::provision::{
     ProvisionedFixture, load_provisioned_fixture, rich, verify_fixture_ancestry,
 };
 use crate::source_journal::SourceJournal;
-use crate::write_transport::{Reply, WriteTransport};
+use crate::write_transport::WriteTransport;
 use crate::{
     CaptureBounds, NOTION_API_VERSION, NotionConnection, SealedCapture, uuid_id, valid_property_id,
     validate_capture,
@@ -16,18 +17,54 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use uncede_artifact::{
-    BehaviorContract, Digest, Edit, EvidenceOrigin, FORMAT_VERSION, ObjectStore, ObservationKind,
-    ObservationReceipt, Query, RecordRef, Scenario, SourceTraceEvidence, TraceStep,
-    write_reference,
+    BehaviorContract, BehaviorProfile, Digest, Edit, EvidenceOrigin, FORMAT_VERSION, ObjectStore,
+    ObservationKind, ObservationReceipt, Query, RecordRef, Scenario, SourceTraceEvidence,
+    TraceStep, write_reference,
 };
+
+#[path = "source_inventory.rs"]
+mod inventory;
 
 /// This grant is available only for the exact fixture created by this collector.
 /// Original workspaces and arbitrary captured pages are never admitted for edits.
 #[derive(Debug)]
 pub struct DisposableSourceSession {
-    fixture: ProvisionedFixture,
+    fixture: FixtureAuthority,
     setup_directory: PathBuf,
     capture: Digest,
+}
+
+#[derive(Clone, Debug)]
+enum FixtureAuthority {
+    Legacy(ProvisionedFixture),
+    Native(ProvisionedNativeFixture),
+}
+
+impl FixtureAuthority {
+    fn origin(&self) -> &EvidenceOrigin {
+        match self {
+            Self::Legacy(f) => &f.origin,
+            Self::Native(f) => &f.origin,
+        }
+    }
+    fn run_id(&self) -> &str {
+        match self {
+            Self::Legacy(f) => &f.run_id,
+            Self::Native(f) => &f.run_id,
+        }
+    }
+    fn profile(&self) -> BehaviorProfile {
+        match self {
+            Self::Legacy(_) => BehaviorProfile::LegacyV0,
+            Self::Native(f) => f.behavior_profile,
+        }
+    }
+    fn scope(&self) -> &uncede_artifact::SourceScope {
+        match self {
+            Self::Legacy(f) => &f.scope,
+            Self::Native(f) => &f.scope,
+        }
+    }
 }
 
 impl DisposableSourceSession {
@@ -55,23 +92,36 @@ impl DisposableSourceSession {
             "exclusive write authority for this disposable fixture is required; Notion offers no compare-and-swap guarantee"
         );
         validate_capture(capture)?;
-        let fixture = load_provisioned_fixture(directory)?;
+        let fixture = if directory.join("native-fixture.ref").exists() {
+            FixtureAuthority::Native(load_native_fixture(directory)?)
+        } else {
+            FixtureAuthority::Legacy(load_provisioned_fixture(directory)?)
+        };
         ensure!(
-            fixture.format_version == FORMAT_VERSION
-                && fixture.origin == origin
+            matches!(
+                &fixture,
+                FixtureAuthority::Native(_)
+                    | FixtureAuthority::Legacy(ProvisionedFixture {
+                        format_version: FORMAT_VERSION,
+                        ..
+                    })
+            ) && fixture.origin() == &origin
                 && capture.manifest.origin == origin,
             "source edit grant requires matching collector fixture and capture provenance"
         );
-        let expected: BTreeSet<_> = fixture.scope.data_sources.iter().collect();
+        let expected: BTreeSet<_> = fixture.scope().data_sources.iter().collect();
         let actual: BTreeSet<_> = capture.manifest.scope.data_sources.iter().collect();
         ensure!(
             expected == actual
-                && expected.len() == 2
+                && expected.len() == fixture.scope().data_sources.len()
                 && actual.len() == capture.manifest.scope.data_sources.len(),
-            "source edit grant must match exactly the two fixture data sources"
+            "source edit grant must match exactly the created fixture data sources"
         );
-        let mut model = CapturedFixture::read(capture)?;
-        model.bind_fixture(&fixture)?;
+        let mut model = match fixture.profile() {
+            BehaviorProfile::LegacyV0 => CapturedFixture::read(capture)?,
+            profile => CapturedFixture::read_with_profile(capture, profile)?,
+        };
+        model.bind_authority(&fixture)?;
         Ok(Self {
             fixture,
             setup_directory: directory.into(),
@@ -104,6 +154,22 @@ pub struct RecordedSourceTraces {
     pub failures: Vec<TraceFailure>,
     pub restoration_verified: bool,
     pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<Digest>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceAttempt {
+    format_version: u32,
+    kind: String,
+    origin: EvidenceOrigin,
+    capture: Digest,
+    contract: Digest,
+    obligation: String,
+    restoration_verified: bool,
+    execution_complete: bool,
+    observations: Vec<crate::SourceRequestReceipt>,
+    limitation: String,
 }
 
 /// Execute only declared steps, retain actual native replies, and restore edits.
@@ -123,7 +189,8 @@ pub(crate) fn record(
     ensure!(
         request.capture.root == request.session.capture
             && request.capture.manifest.origin == origin
-            && request.session.fixture.origin == origin,
+            && request.session.fixture.origin() == &origin
+            && request.contract.behavior_profile == request.session.fixture.profile(),
         "trace session is bound to another capture or provenance"
     );
     validate_capture(request.capture)?;
@@ -132,8 +199,9 @@ pub(crate) fn record(
             && request.contract.capture == request.capture.root,
         "frozen behavior contract does not belong to this capture"
     );
-    let mut model = CapturedFixture::read(request.capture)?;
-    model.bind_fixture(&request.session.fixture)?;
+    let mut model =
+        CapturedFixture::read_with_profile(request.capture, request.contract.behavior_profile)?;
+    model.bind_authority(&request.session.fixture)?;
     let mut obligations = Vec::new();
     let mut ids = BTreeSet::new();
     for obligation in &request.contract.obligations {
@@ -176,13 +244,14 @@ pub(crate) fn record(
     );
     let journal = SourceJournal::open(&request.output)?;
     let store = ObjectStore::new(&request.output);
-    let mut http = WriteTransport::new(connection, request.bounds, store.clone(), &origin)?;
+    let mut http = WriteTransport::new(connection, request.bounds, store.clone(), &origin)?
+        .with_profile(request.contract.behavior_profile);
     http.validate_body(&serde_json::to_value(request.contract)?)?;
     let contract_root = store.put_json(request.contract)?;
     journal.bind("operation", &"record_source_traces_v1")?;
     journal.bind("capture", &request.capture.root)?;
     journal.bind("contract", &contract_root)?;
-    journal.bind("fixture_run", &request.session.fixture.run_id)?;
+    journal.bind("fixture_run", &request.session.fixture.run_id())?;
     journal.bind("origin", &origin)?;
     ensure!(
         journal
@@ -204,6 +273,7 @@ pub(crate) fn record(
         failures: vec![],
         restoration_verified: true,
         complete: false,
+        attempts: vec![],
     };
     for (obligation, steps) in obligations {
         let key = format!("completed:{}", Digest::of(obligation.as_bytes()));
@@ -211,12 +281,34 @@ pub(crate) fn record(
             let retained: SourceTraceEvidence = store.read_json(&digest)?;
             ensure!(
                 retained.capture == request.capture.root
+                    && retained
+                        .contract
+                        .as_ref()
+                        .is_none_or(|root| root == &result.contract)
+                    && (request.contract.behavior_profile.is_legacy()
+                        || retained.contract.as_ref() == Some(&result.contract))
                     && retained.obligation == obligation
                     && retained.steps == steps
                     && retained.origin == origin,
                 "retained completed trace dependency mismatch"
             );
             result.traces.push(digest);
+            if !request.contract.behavior_profile.is_legacy() {
+                let root = journal
+                    .get::<Digest>(&format!("attempt:{key}"))?
+                    .context("completed v1 trace lacks its restoration evidence")?;
+                let proof: SourceAttempt = store.read_json(&root)?;
+                ensure!(
+                    proof.capture == request.capture.root
+                        && proof.contract == result.contract
+                        && proof.obligation == obligation
+                        && proof.restoration_verified
+                        && proof.execution_complete
+                        && proof.origin == origin,
+                    "completed native source attempt binding mismatch"
+                );
+                result.attempts.push(root);
+            }
             continue;
         }
         let mut active = ActiveTrace {
@@ -224,8 +316,10 @@ pub(crate) fn record(
             pending_patch: false,
             originals: BTreeMap::new(),
             expected: expected.clone(),
+            relations: model.relations(),
         };
         journal.set("active_trace", &Some(&active))?;
+        let since = journal.count()?;
         let execution = execute_trace(&model, &mut http, &journal, &mut active, obligation, steps);
         let restoration = if active.pending_patch {
             Err(anyhow::anyhow!(
@@ -235,6 +329,16 @@ pub(crate) fn record(
             restore_trace(&model, &mut http, &journal, &mut active)
         };
         let restored = restoration.is_ok();
+        if !request.contract.behavior_profile.is_legacy() {
+            let proof = SourceAttempt { format_version: FORMAT_VERSION, kind: "notion_source_attempt".into(), origin: origin.clone(),
+                capture: request.capture.root.clone(), contract: result.contract.clone(), obligation: obligation.into(),
+                restoration_verified: restored, execution_complete: execution.is_ok(),
+                observations: crate::native_fixture::observations(&journal, &store, since)?,
+                limitation: "Actual transformed request/response receipts. Exclusive source authority is assumed and original native channel byte equality is not claimed".into() };
+            let root = store.put_json(&proof)?;
+            journal.set(&format!("attempt:{key}"), &root)?;
+            result.attempts.push(root);
+        }
         if restored {
             expected = active.expected.clone();
             journal.set("restored_pages", &expected)?;
@@ -243,6 +347,7 @@ pub(crate) fn record(
         match (execution, restoration) {
             (Ok(observations), Ok(())) => {
                 let trace = SourceTraceEvidence { format_version: FORMAT_VERSION, capture: request.capture.root.clone(),
+                    contract: (!request.contract.behavior_profile.is_legacy()).then(|| result.contract.clone()),
                     origin: origin.clone(), obligation: obligation.into(), steps: steps.to_vec(), observations,
                     assumptions: vec![
                         "The caller grants exclusive writes to the exact collector-created disposable fixture".into(),
@@ -295,15 +400,19 @@ struct ActiveTrace {
     pending_patch: bool,
     originals: BTreeMap<String, BTreeMap<String, Value>>,
     expected: BTreeMap<String, Value>,
+    #[serde(default)]
+    relations: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 struct CapturedFixture {
+    profile: BehaviorProfile,
     schemas: BTreeMap<String, Value>,
     properties: BTreeMap<String, BTreeMap<String, Property>>,
     pages: BTreeMap<String, Value>,
     page_sources: BTreeMap<String, String>,
     finished_ms: u64,
-    fixture: Option<ProvisionedFixture>,
+    fixture: Option<FixtureAuthority>,
+    complete_relations: BTreeMap<(String, String), Value>,
 }
 
 struct Property {
@@ -312,7 +421,45 @@ struct Property {
 }
 
 impl CapturedFixture {
+    fn bind_authority(&mut self, fixture: &FixtureAuthority) -> Result<()> {
+        ensure!(
+            fixture.profile() == self.profile,
+            "source edit authority has another behavior profile"
+        );
+        match fixture {
+            FixtureAuthority::Legacy(fixture) => self.bind_fixture(fixture)?,
+            FixtureAuthority::Native(fixture) => {
+                fixture.validate()?;
+                let expected: BTreeMap<_, _> = fixture
+                    .pages
+                    .values()
+                    .map(|record| (record.id.clone(), record.data_source.clone()))
+                    .collect();
+                ensure!(
+                    self.page_sources == expected && self.pages.len() == fixture.pages.len(),
+                    "source edit grant must match every exact created native fixture page and source"
+                );
+            }
+        }
+        self.fixture = Some(fixture.clone());
+        Ok(())
+    }
+    fn relations(&self) -> BTreeMap<String, BTreeMap<String, Value>> {
+        let mut relations = BTreeMap::<String, BTreeMap<String, Value>>::new();
+        for ((page, property), payload) in &self.complete_relations {
+            relations
+                .entry(page.clone())
+                .or_default()
+                .insert(property.clone(), payload.clone());
+        }
+        relations
+    }
+
     fn read(capture: &SealedCapture) -> Result<Self> {
+        Self::read_with_profile(capture, BehaviorProfile::LegacyV0)
+    }
+
+    fn read_with_profile(capture: &SealedCapture, profile: BehaviorProfile) -> Result<Self> {
         ensure!(
             capture.manifest.limits.is_empty(),
             "source editing requires a complete bounded fixture capture without gaps"
@@ -322,12 +469,14 @@ impl CapturedFixture {
             "capture API version is not the reviewed source write version"
         );
         let mut model = Self {
+            profile,
             schemas: BTreeMap::new(),
             properties: BTreeMap::new(),
             pages: BTreeMap::new(),
             page_sources: BTreeMap::new(),
             finished_ms: capture.manifest.interval.finished_ms,
             fixture: None,
+            complete_relations: BTreeMap::new(),
         };
         for source in &capture.manifest.scope.data_sources {
             let mut before = false;
@@ -359,7 +508,9 @@ impl CapturedFixture {
                         before |= phase == "before" || phase == "initial";
                         after |= phase == "after" || phase == "final";
                     }
-                    ObservationKind::Rows { data_source } if data_source == source => {
+                    ObservationKind::Rows { data_source }
+                        if data_source == source && profile.is_legacy() =>
+                    {
                         ensure!(
                             observation.response.status == 200,
                             "captured fixture enumeration failed"
@@ -389,7 +540,7 @@ impl CapturedFixture {
                 }
             }
             ensure!(
-                before && after && rows_complete,
+                before && after && (rows_complete || !profile.is_legacy()),
                 "captured fixture lacks initial/final schemas or complete rows"
             );
             let mut declared = BTreeMap::new();
@@ -408,10 +559,11 @@ impl CapturedFixture {
                     .and_then(Value::as_str)
                     .context("captured property kind absent")?;
                 ensure!(
-                    matches!(
-                        kind,
-                        "title" | "rich_text" | "number" | "checkbox" | "relation" | "formula"
-                    ),
+                    !profile.is_legacy()
+                        || matches!(
+                            kind,
+                            "title" | "rich_text" | "number" | "checkbox" | "relation" | "formula"
+                        ),
                     "fixture contains a property outside the reviewed source-edit family"
                 );
                 let target = property
@@ -433,6 +585,18 @@ impl CapturedFixture {
             }
             ensure!(!declared.is_empty(), "captured fixture has no properties");
             model.properties.insert(source.clone(), declared);
+            if !profile.is_legacy() {
+                let properties: Vec<_> = model.properties[source].keys().cloned().collect();
+                for page in inventory::captured(capture, source, &properties)? {
+                    let id = page_identity(&page, source)?;
+                    ensure!(
+                        model.pages.len() < CaptureBounds::default().max_rows
+                            && model.pages.insert(id.clone(), page).is_none(),
+                        "captured source fixture repeats a page or exceeds its shared row bound"
+                    );
+                    model.page_sources.insert(id, source.clone());
+                }
+            }
         }
         for (id, page) in &model.pages {
             let source = &model.page_sources[id];
@@ -449,7 +613,23 @@ impl CapturedFixture {
                     value.get("type").and_then(Value::as_str) == Some(schema.kind.as_str()),
                     "captured property kind disagrees with schema"
                 );
-                if schema.kind != "formula" {
+                if schema.kind == "relation" && profile == BehaviorProfile::RefListV1 {
+                    model.complete_relations.insert(
+                        (id.clone(), property.clone()),
+                        crate::source_property::captured_relation(
+                            capture,
+                            &RecordRef {
+                                data_source: source.clone(),
+                                id: id.clone(),
+                            },
+                            property,
+                            value,
+                        )?,
+                    );
+                } else if matches!(
+                    schema.kind.as_str(),
+                    "title" | "rich_text" | "number" | "checkbox" | "relation"
+                ) {
                     writable_value(value, &schema.kind)?;
                 }
                 if schema.kind == "relation" {
@@ -461,7 +641,11 @@ impl CapturedFixture {
                         model.schemas.contains_key(target_source),
                         "relation target is outside captured scope"
                     );
-                    for target in value
+                    let full = model
+                        .complete_relations
+                        .get(&(id.clone(), property.clone()))
+                        .unwrap_or(*value);
+                    for target in full
                         .get("relation")
                         .and_then(Value::as_array)
                         .context("relation list absent")?
@@ -502,7 +686,7 @@ impl CapturedFixture {
             fixture.customers_data_source != fixture.tasks_data_source,
             "fixture sources overlap"
         );
-        self.fixture = Some(fixture.clone());
+        self.fixture = Some(FixtureAuthority::Legacy(fixture.clone()));
         Ok(())
     }
 
@@ -511,13 +695,14 @@ impl CapturedFixture {
         journal: &SourceJournal,
         http: &mut WriteTransport<'_>,
     ) -> Result<()> {
-        verify_fixture_ancestry(
-            self.fixture
-                .as_ref()
-                .context("source fixture authority absent")?,
-            journal,
-            http,
-        )
+        match self
+            .fixture
+            .as_ref()
+            .context("source fixture authority absent")?
+        {
+            FixtureAuthority::Legacy(fixture) => verify_fixture_ancestry(fixture, journal, http),
+            FixtureAuthority::Native(fixture) => fixture.verify(journal, http),
+        }
     }
 
     fn property(&self, record: &RecordRef, property: &str) -> Result<&Property> {
@@ -603,6 +788,10 @@ impl CapturedFixture {
                 property,
                 target,
             } => {
+                ensure!(
+                    self.profile.is_legacy(),
+                    "legacy reference edit requires the legacy profile"
+                );
                 let schema = self.property(record, property)?;
                 ensure!(
                     schema.kind == "relation",
@@ -616,6 +805,33 @@ impl CapturedFixture {
                         "relation edit target is outside captured selected target source"
                     );
                     values.push(json!({"id":target.id}));
+                }
+                (record, property, json!({"relation":values}))
+            }
+            Edit::SetReferences {
+                record,
+                property,
+                targets,
+            } => {
+                ensure!(
+                    self.profile == BehaviorProfile::RefListV1,
+                    "multi-target edits require the v1 profile"
+                );
+                let schema = self.property(record, property)?;
+                ensure!(
+                    schema.kind == "relation" && targets.len() <= 100,
+                    "multi-target edit requires a bounded relation schema"
+                );
+                let mut seen = BTreeSet::new();
+                let mut values = Vec::new();
+                for target in targets {
+                    ensure!(
+                        schema.target.as_ref() == Some(&target.data_source)
+                            && self.page_sources.get(&target.id) == Some(&target.data_source)
+                            && seen.insert(target),
+                        "relation edit target is duplicate or outside the captured target source"
+                    );
+                    values.push(json!({"id": target.id}));
                 }
                 (record, property, json!({"relation":values}))
             }
@@ -635,7 +851,7 @@ fn execute_trace(
     let mut observations = Vec::new();
     let mut previous_ms = model.finished_ms;
     for (index, step) in steps.iter().enumerate() {
-        let reply = match step {
+        let mut replies = match step {
             TraceStep::Edit { edit } => {
                 let (record, property, value) = model.edit_payload(edit)?;
                 patch(model, http, journal, active, &record, &property, value)?
@@ -644,20 +860,33 @@ fn execute_trace(
                 query: Query::Field { record, property } | Query::Reference { record, property },
             } => {
                 guard_page(model, http, journal, active, &record.id)?;
-                let reply = http.request(
-                    journal,
-                    "declared-query",
-                    "GET",
-                    &format!("/v1/pages/{}/properties/{property}", record.id),
-                    BTreeMap::new(),
-                    None,
-                )?;
-                ensure!(
-                    reply.receipt.response.status == 200,
-                    "native declared property query failed"
-                );
-                complete_property(&reply.body, property)?;
-                reply
+                if model.profile == BehaviorProfile::RefListV1 {
+                    crate::source_property::query(
+                        http,
+                        journal,
+                        record,
+                        property,
+                        matches!(
+                            model.property(record, property)?.kind.as_str(),
+                            "title" | "rich_text" | "relation"
+                        ),
+                    )?
+                } else {
+                    let reply = http.request(
+                        journal,
+                        "declared-query",
+                        "GET",
+                        &format!("/v1/pages/{}/properties/{property}", record.id),
+                        BTreeMap::new(),
+                        None,
+                    )?;
+                    ensure!(
+                        reply.receipt.response.status == 200,
+                        "native declared property query failed"
+                    );
+                    complete_property(&reply.body, property)?;
+                    vec![reply.receipt.step(obligation, index)]
+                }
             }
             TraceStep::Query {
                 query: Query::RecordExists { record },
@@ -677,15 +906,25 @@ fn execute_trace(
                     "native existence query failed"
                 );
                 same_page(&active.expected[&record.id], &reply.body, true)?;
-                reply
+                vec![reply.receipt.step(obligation, index)]
             }
         };
+        for reply in &mut replies {
+            ensure!(
+                reply.observed_ms >= previous_ms,
+                "source clock moved backward or trace predates capture completion"
+            );
+            previous_ms = reply.observed_ms;
+            reply.kind = ObservationKind::SourceTrace {
+                trace: obligation.into(),
+                step: index,
+            };
+        }
         ensure!(
-            reply.receipt.observed_ms >= previous_ms,
-            "source clock moved backward or trace predates capture completion"
+            observations.len() + replies.len() <= 640,
+            "source trace exceeds its declared 640-receipt bound"
         );
-        previous_ms = reply.receipt.observed_ms;
-        observations.push(reply.receipt.step(obligation, index));
+        observations.extend(replies);
     }
     Ok(observations)
 }
@@ -698,12 +937,22 @@ fn patch(
     record: &RecordRef,
     property: &str,
     value: Value,
-) -> Result<Reply> {
+) -> Result<Vec<ObservationReceipt>> {
     model.verify_ancestry(journal, http)?;
     guard_page(model, http, journal, active, &record.id)?;
     let current = properties_by_id(&active.expected[&record.id])?;
     let schema = model.property(record, property)?;
-    let original = writable_value(current[property], &schema.kind)?;
+    let list = schema.kind == "relation" && model.profile == BehaviorProfile::RefListV1;
+    let original = if list {
+        active
+            .relations
+            .get(&record.id)
+            .and_then(|properties| properties.get(property))
+            .context("complete original relation payload absent")?
+            .clone()
+    } else {
+        writable_value(current[property], &schema.kind)?
+    };
     active
         .originals
         .entry(record.id.clone())
@@ -740,15 +989,32 @@ fn patch(
     );
     let actual = properties_by_id(&reply.body)?;
     let schema = model.property(record, property)?;
-    ensure!(
-        writable_value(
+    let mut observations = vec![reply.receipt.step("pending-edit-binding", 0)];
+    if list {
+        let receipts = crate::source_property::query(http, journal, record, property, true)?;
+        let complete = crate::source_property::relation_payload(&http.store, &receipts, property)?;
+        ensure!(
+            crate::source_property::same_relation(&complete, &value)?,
+            "native paginated edit read does not confirm the declared payload"
+        );
+        crate::source_property::inline_agrees(
             actual
                 .get(property)
                 .context("edit response omitted edited property")?,
-            &schema.kind
-        )? == value,
-        "native edit response does not confirm the declared payload"
-    );
+            &complete,
+        )?;
+        observations.extend(receipts);
+    } else {
+        ensure!(
+            writable_value(
+                actual
+                    .get(property)
+                    .context("edit response omitted edited property")?,
+                &schema.kind
+            )? == value,
+            "native edit response does not confirm the declared payload"
+        );
+    }
     let prior = properties_by_id(&active.expected[&record.id])?;
     for (id, property_schema) in &model.properties[&record.data_source] {
         if id != property && property_schema.kind != "formula" {
@@ -765,9 +1031,16 @@ fn patch(
     active
         .expected
         .insert(record.id.clone(), reply.body.clone());
+    if list {
+        active
+            .relations
+            .entry(record.id.clone())
+            .or_default()
+            .insert(property.into(), value);
+    }
     active.pending_patch = false;
     journal.set("active_trace", &Some(&*active))?;
-    Ok(reply)
+    Ok(observations)
 }
 
 fn guard_page(
@@ -795,7 +1068,33 @@ fn guard_page(
     );
     same_page(&active.expected[page], &reply.body, true).context(
         "source page changed outside the recorded edit sequence; stop for manual reconciliation",
-    )
+    )?;
+    if let Some(relations) = active.relations.get(page) {
+        guard_relations(model, http, journal, page, relations)?;
+    }
+    Ok(())
+}
+
+fn guard_relations(
+    model: &CapturedFixture,
+    http: &mut WriteTransport<'_>,
+    journal: &SourceJournal,
+    page: &str,
+    expected: &BTreeMap<String, Value>,
+) -> Result<()> {
+    let record = RecordRef {
+        data_source: model.page_sources[page].clone(),
+        id: page.into(),
+    };
+    for (property, original) in expected {
+        let receipts = crate::source_property::query(http, journal, &record, property, true)?;
+        let actual = crate::source_property::relation_payload(&http.store, &receipts, property)?;
+        ensure!(
+            crate::source_property::same_relation(original, &actual)?,
+            "complete relation changed outside the recorded edit sequence"
+        );
+    }
+    Ok(())
 }
 
 fn restore_trace(
@@ -854,6 +1153,7 @@ fn preflight(
     markers: bool,
 ) -> Result<()> {
     model.verify_ancestry(journal, http)?;
+    let mut total_rows = 0;
     for (source, schema) in &model.schemas {
         let reply = http.request(
             journal,
@@ -870,26 +1170,31 @@ fn preflight(
             "live fixture schema differs from captured schema"
         );
         let properties: Vec<_> = model.properties[source].keys().cloned().collect();
-        let reply = http.request(
-            journal,
-            "row-preflight",
-            "POST",
-            &format!("/v1/data_sources/{source}/query"),
-            BTreeMap::from([("filter_properties".into(), properties)]),
-            Some(json!({"page_size":100,"result_type":"page","archive_status":"active"})),
-        )?;
-        ensure!(
-            reply.receipt.response.status == 200,
-            "live fixture row inventory cannot be read"
-        );
-        complete_list(&reply.body)?;
+        let pages = if model.profile.is_legacy() {
+            let reply = http.request(
+                journal,
+                "row-preflight",
+                "POST",
+                &format!("/v1/data_sources/{source}/query"),
+                BTreeMap::from([("filter_properties".into(), properties)]),
+                Some(json!({"page_size":100,"result_type":"page","archive_status":"active"})),
+            )?;
+            ensure!(
+                reply.receipt.response.status == 200,
+                "live fixture row inventory cannot be read"
+            );
+            complete_list(&reply.body)?;
+            reply
+                .body
+                .get("results")
+                .and_then(Value::as_array)
+                .context("live row inventory absent")?
+                .clone()
+        } else {
+            inventory::live(http, journal, source, &properties, &mut total_rows)?
+        };
         let mut seen = BTreeSet::new();
-        for page in reply
-            .body
-            .get("results")
-            .and_then(Value::as_array)
-            .context("live row inventory absent")?
-        {
+        for page in &pages {
             let id = page_identity(page, source)?;
             ensure!(
                 seen.insert(id.clone()) && model.page_sources.get(&id) == Some(source),
@@ -915,6 +1220,9 @@ fn preflight(
                     .count(),
             "live fixture page inventory differs from exact captured scope"
         );
+    }
+    for (page, relations) in model.relations() {
+        guard_relations(model, http, journal, &page, &relations)?;
     }
     Ok(())
 }

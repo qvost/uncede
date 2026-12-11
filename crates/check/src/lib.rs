@@ -3,10 +3,11 @@
 mod grist;
 mod numeric;
 mod probe;
+mod references;
 mod source;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uncede_artifact::*;
@@ -14,14 +15,14 @@ use uncede_artifact::*;
 pub use grist::GristReadConnection;
 pub use probe::DisposableDestinationSession;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Checked,
     Partial,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingStatus {
     Matched,
@@ -29,7 +30,7 @@ pub enum FindingStatus {
     Unresolved,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub obligation: String,
     pub status: FindingStatus,
@@ -37,13 +38,21 @@ pub struct Finding {
     pub evidence: Vec<Digest>,
 }
 
-/// Constructed only by `evaluate`; deserializing a saved tag cannot mint a verdict.
 #[derive(Clone, Debug, Serialize)]
+struct DestinationObservation {
+    format_version: u32,
+    kind: &'static str,
+    receipts: Vec<Digest>,
+}
+
+/// Constructed only by `evaluate`; deserializing a saved tag cannot mint a verdict.
+#[derive(Clone, Debug)]
 pub struct EvaluatedCandidate {
     format_version: u32,
     capture: Digest,
     contract: Digest,
     candidate: Digest,
+    behavior_profile: BehaviorProfile,
     destination: DestinationIdentity,
     source_origin: EvidenceOrigin,
     checked_started_ms: u64,
@@ -56,6 +65,221 @@ pub struct EvaluatedCandidate {
     checker_build: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvaluationHeader {
+    format_version: u32,
+    capture: Digest,
+    contract: Digest,
+    candidate: Digest,
+    #[serde(default, skip_serializing_if = "BehaviorProfile::is_legacy")]
+    behavior_profile: BehaviorProfile,
+    destination: DestinationIdentity,
+    source_origin: EvidenceOrigin,
+    checked_started_ms: u64,
+    checked_finished_ms: u64,
+    state_before: Option<String>,
+    state_after: Option<String>,
+    verdict: Verdict,
+    limitations: Vec<String>,
+    checker_build: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+struct FindingResult {
+    status: FindingStatus,
+    detail: String,
+    evidence: Vec<Digest>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NormalizedFinding {
+    obligation: String,
+    result: usize,
+}
+
+impl EvaluatedCandidate {
+    fn header(&self) -> EvaluationHeader {
+        EvaluationHeader {
+            format_version: self.format_version,
+            capture: self.capture.clone(),
+            contract: self.contract.clone(),
+            candidate: self.candidate.clone(),
+            behavior_profile: self.behavior_profile,
+            destination: self.destination.clone(),
+            source_origin: self.source_origin.clone(),
+            checked_started_ms: self.checked_started_ms,
+            checked_finished_ms: self.checked_finished_ms,
+            state_before: self.state_before.clone(),
+            state_after: self.state_after.clone(),
+            verdict: self.verdict,
+            limitations: self.limitations.clone(),
+            checker_build: self.checker_build.clone(),
+        }
+    }
+
+    /// Persist repeated finding payloads once while keeping the public JSON output expanded.
+    pub fn persist(&self, store: &ObjectStore) -> Result<Digest> {
+        let mut results = Vec::<FindingResult>::new();
+        let mut result_indices = BTreeMap::<FindingResult, usize>::new();
+        let mut findings = Vec::<NormalizedFinding>::with_capacity(self.findings.len());
+        for finding in &self.findings {
+            let result = FindingResult {
+                status: finding.status,
+                detail: finding.detail.clone(),
+                evidence: finding.evidence.clone(),
+            };
+            let result = if let Some(index) = result_indices.get(&result) {
+                *index
+            } else {
+                let index = results.len();
+                result_indices.insert(result.clone(), index);
+                results.push(result);
+                index
+            };
+            findings.push(NormalizedFinding {
+                obligation: finding.obligation.clone(),
+                result,
+            });
+        }
+        let mut value = serde_json::to_value(self.header())?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("evaluation header did not serialize as an object"))?;
+        object.insert("evaluation_encoding".into(), "finding_dictionary_v1".into());
+        object.insert("finding_results".into(), serde_json::to_value(results)?);
+        object.insert("findings".into(), serde_json::to_value(findings)?);
+        Ok(store.put(&serde_json::to_vec(&value)?)?)
+    }
+}
+
+impl Serialize for EvaluatedCandidate {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(15))?;
+        map.serialize_entry("format_version", &self.format_version)?;
+        map.serialize_entry("capture", &self.capture)?;
+        map.serialize_entry("contract", &self.contract)?;
+        map.serialize_entry("candidate", &self.candidate)?;
+        if !self.behavior_profile.is_legacy() {
+            map.serialize_entry("behavior_profile", &self.behavior_profile)?;
+        }
+        map.serialize_entry("destination", &self.destination)?;
+        map.serialize_entry("source_origin", &self.source_origin)?;
+        map.serialize_entry("checked_started_ms", &self.checked_started_ms)?;
+        map.serialize_entry("checked_finished_ms", &self.checked_finished_ms)?;
+        map.serialize_entry("state_before", &self.state_before)?;
+        map.serialize_entry("state_after", &self.state_after)?;
+        map.serialize_entry("verdict", &self.verdict)?;
+        map.serialize_entry("findings", &self.findings)?;
+        map.serialize_entry("limitations", &self.limitations)?;
+        map.serialize_entry("checker_build", &self.checker_build)?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for EvaluatedCandidate {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut header_value = value.clone();
+        let encoding = header_value
+            .as_object_mut()
+            .ok_or_else(|| serde::de::Error::custom("evaluation must be an object"))?
+            .remove("evaluation_encoding");
+        let result_dictionary = header_value
+            .as_object_mut()
+            .expect("object checked above")
+            .remove("finding_results");
+        let findings_value = header_value
+            .as_object_mut()
+            .expect("object checked above")
+            .remove("findings")
+            .ok_or_else(|| serde::de::Error::custom("missing findings"))?;
+        let header: EvaluationHeader =
+            serde_json::from_value(header_value).map_err(serde::de::Error::custom)?;
+        let findings = match encoding {
+            None => {
+                if result_dictionary.is_some()
+                    || findings_value.as_array().is_none_or(|items| {
+                        items.iter().any(|item| {
+                            item.get("result").is_some() || item.get("evidence").is_none()
+                        })
+                    })
+                {
+                    return Err(serde::de::Error::custom(
+                        "legacy findings cannot contain normalized entries",
+                    ));
+                }
+                serde_json::from_value(findings_value).map_err(serde::de::Error::custom)?
+            }
+            Some(serde_json::Value::String(encoding)) if encoding == "finding_dictionary_v1" => {
+                let results: Vec<FindingResult> =
+                    serde_json::from_value(result_dictionary.ok_or_else(|| {
+                        serde::de::Error::custom("missing finding result dictionary")
+                    })?)
+                    .map_err(serde::de::Error::custom)?;
+                let entries: Vec<NormalizedFinding> =
+                    serde_json::from_value(findings_value).map_err(serde::de::Error::custom)?;
+                let mut used = vec![false; results.len()];
+                let mut unique = BTreeSet::new();
+                if results.iter().any(|item| !unique.insert(item)) {
+                    return Err(serde::de::Error::custom(
+                        "finding result dictionary contains duplicate entries",
+                    ));
+                }
+                let findings = entries
+                    .into_iter()
+                    .map(|entry| {
+                        let result = results.get(entry.result).ok_or_else(|| {
+                            serde::de::Error::custom("finding result index out of range")
+                        })?;
+                        used[entry.result] = true;
+                        Ok(Finding {
+                            obligation: entry.obligation,
+                            status: result.status,
+                            detail: result.detail.clone(),
+                            evidence: result.evidence.clone(),
+                        })
+                    })
+                    .collect::<std::result::Result<Vec<_>, D::Error>>()?;
+                if used.iter().any(|used| !used) {
+                    return Err(serde::de::Error::custom(
+                        "finding result dictionary contains unused entries",
+                    ));
+                }
+                findings
+            }
+            _ => {
+                return Err(serde::de::Error::custom("unsupported evaluation encoding"));
+            }
+        };
+        Ok(Self {
+            format_version: header.format_version,
+            capture: header.capture,
+            contract: header.contract,
+            candidate: header.candidate,
+            behavior_profile: header.behavior_profile,
+            destination: header.destination,
+            source_origin: header.source_origin,
+            checked_started_ms: header.checked_started_ms,
+            checked_finished_ms: header.checked_finished_ms,
+            state_before: header.state_before,
+            state_after: header.state_after,
+            verdict: header.verdict,
+            findings,
+            limitations: header.limitations,
+            checker_build: header.checker_build,
+        })
+    }
+}
+
 impl EvaluatedCandidate {
     pub fn verdict(&self) -> Verdict {
         self.verdict
@@ -65,9 +289,6 @@ impl EvaluatedCandidate {
     }
     pub fn limitations(&self) -> &[String] {
         &self.limitations
-    }
-    pub fn persist(&self, store: &ObjectStore) -> Result<Digest> {
-        Ok(store.put_json(self)?)
     }
 }
 
@@ -93,18 +314,38 @@ pub fn freeze_with_inputs(
     capture: &Digest,
     inputs: &ContractInputs,
 ) -> Result<BehaviorContract> {
-    inputs.validate()?;
-    let source = source::SourceData::read(store, capture)?;
-    freeze_source_with_inputs(capture, &source, inputs)
+    freeze_with_profile(store, capture, inputs, BehaviorProfile::LegacyV0)
 }
 
+/// Freeze every obligation under one explicitly declared supported-behavior profile.
+pub fn freeze_with_profile(
+    store: &ObjectStore,
+    capture: &Digest,
+    inputs: &ContractInputs,
+    profile: BehaviorProfile,
+) -> Result<BehaviorContract> {
+    inputs.validate()?;
+    let source = source::SourceData::read_with_profile(store, capture, profile)?;
+    freeze_source_with_profile(capture, &source, inputs, profile)
+}
+
+#[cfg(test)]
 fn freeze_source_with_inputs(
     capture: &Digest,
     source: &source::SourceData,
     inputs: &ContractInputs,
 ) -> Result<BehaviorContract> {
+    freeze_source_with_profile(capture, source, inputs, BehaviorProfile::LegacyV0)
+}
+
+fn freeze_source_with_profile(
+    capture: &Digest,
+    source: &source::SourceData,
+    inputs: &ContractInputs,
+    profile: BehaviorProfile,
+) -> Result<BehaviorContract> {
     inputs.validate()?;
-    let mut contract = freeze_source(capture, source);
+    let mut contract = freeze_source_profile(capture, source, profile);
     contract.inputs = inputs.clone();
     if let Some(value) = &inputs.reference_rename {
         for obligation in &mut contract.obligations {
@@ -125,6 +366,14 @@ fn freeze_source_with_inputs(
 }
 
 fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContract {
+    freeze_source_profile(capture, source, BehaviorProfile::LegacyV0)
+}
+
+fn freeze_source_profile(
+    capture: &Digest,
+    source: &source::SourceData,
+    profile: BehaviorProfile,
+) -> BehaviorContract {
     let mut obligations = vec![
         capability("destination:owner_only", "owner_only", None, None, true),
         capability(
@@ -228,7 +477,7 @@ fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContr
                 };
                 obligations.push(Obligation {
                     id: format!("snapshot:{table_id}:{record_id}:{}", property.id),
-                    required: true,
+                    required: profile.is_legacy() || source::supported_kind(&property.kind),
                     scenario: Scenario::Snapshot {
                         query: query.clone(),
                     },
@@ -335,10 +584,19 @@ fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContr
                         });
                     }
                 }
-                if let Some(source::SourceValue::References(targets)) = record
-                    .fields
-                    .get(&property.id)
-                    .and_then(|f| f.value.as_ref())
+                if profile == BehaviorProfile::RefListV1 && property.kind == "relation" {
+                    obligations.extend(references::obligations(
+                        &record_ref,
+                        property,
+                        record.fields.get(&property.id),
+                        source,
+                    ));
+                }
+                if profile.is_legacy()
+                    && let Some(source::SourceValue::References(targets)) = record
+                        .fields
+                        .get(&property.id)
+                        .and_then(|f| f.value.as_ref())
                     && targets.len() == 1
                 {
                     let target = &targets[0];
@@ -413,6 +671,7 @@ fn freeze_source(capture: &Digest, source: &source::SourceData) -> BehaviorContr
     BehaviorContract {
         format_version: FORMAT_VERSION,
         capture: capture.clone(),
+        behavior_profile: profile,
         obligations,
         inventory,
         inputs: ContractInputs::default(),
@@ -469,13 +728,20 @@ pub fn validate_finding_inventory<'a>(
 pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
     let started = now_ms();
     obligation_ids(request.contract)?;
-    let source = source::SourceData::read(request.store, request.capture)?;
-    let frozen = freeze_source_with_inputs(request.capture, &source, &request.contract.inputs)?;
+    let profile = request.contract.behavior_profile;
+    let source = source::SourceData::read_with_profile(request.store, request.capture, profile)?;
+    let frozen =
+        freeze_source_with_profile(request.capture, &source, &request.contract.inputs, profile)?;
+    // Both values use the same serde field order; nested JSON maps are key-sorted.
+    // Comparing their serialized bytes preserves the full inventory check without
+    // building and traversing two intermediate Value trees.
+    let frozen_bytes = serde_json::to_vec(&frozen)?;
+    let contract_bytes = serde_json::to_vec(request.contract)?;
     ensure!(
-        serde_json::to_value(&frozen)? == serde_json::to_value(request.contract)?,
+        frozen_bytes == contract_bytes,
         "contract differs from the complete independently frozen obligation inventory"
     );
-    let contract_digest = Digest::of(&serde_json::to_vec(request.contract)?);
+    let contract_digest = Digest::of(&contract_bytes);
     ensure!(
         request.candidate.format_version == FORMAT_VERSION
             && request.candidate.capture == *request.capture
@@ -485,10 +751,17 @@ pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
     request
         .connection
         .validate_destination(&request.candidate.destination)?;
-    let observation = request
-        .connection
-        .observe(request.store, request.candidate)?;
-    let correspondence = Correspondence::validate(&source, request.candidate, &observation);
+    let observation =
+        request
+            .connection
+            .observe_with_profile(request.store, request.candidate, profile)?;
+    let correspondence =
+        Correspondence::validate_with_profile(&source, request.candidate, &observation, profile);
+    let destination_observation = request.store.put_json(&DestinationObservation {
+        format_version: FORMAT_VERSION,
+        kind: "destination_observation",
+        receipts: observation.receipts.clone(),
+    })?;
     let mut findings = Vec::new();
     for obligation in &request.contract.obligations {
         let (status, detail, extra_evidence) = match &obligation.scenario {
@@ -526,7 +799,7 @@ pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
                 &request,
             ),
         };
-        let mut evidence = observation.receipts.clone();
+        let mut evidence = vec![destination_observation.clone()];
         evidence.extend(extra_evidence);
         findings.push(Finding {
             obligation: obligation.id.clone(),
@@ -570,6 +843,7 @@ pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
         capture: request.capture.clone(),
         contract: contract_digest,
         candidate: Digest::of(&serde_json::to_vec(request.candidate)?),
+        behavior_profile: profile,
         destination: request.candidate.destination.clone(),
         source_origin: source.manifest.origin,
         checked_started_ms: started,
@@ -588,6 +862,7 @@ pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
 }
 
 struct Correspondence<'a> {
+    profile: BehaviorProfile,
     tables: BTreeMap<String, &'a TableMapping>,
     rows: BTreeMap<String, BTreeMap<String, i64>>,
     properties: BTreeMap<String, BTreeMap<String, &'a PropertyMapping>>,
@@ -597,12 +872,23 @@ struct Correspondence<'a> {
 }
 
 impl<'a> Correspondence<'a> {
+    #[cfg(test)]
     fn validate(
         source: &source::SourceData,
         candidate: &'a CandidateManifest,
         destination: &grist::ObservedDestination,
     ) -> Self {
+        Self::validate_with_profile(source, candidate, destination, BehaviorProfile::LegacyV0)
+    }
+
+    fn validate_with_profile(
+        source: &source::SourceData,
+        candidate: &'a CandidateManifest,
+        destination: &grist::ObservedDestination,
+        profile: BehaviorProfile,
+    ) -> Self {
         let mut result = Self {
+            profile,
             tables: BTreeMap::new(),
             rows: BTreeMap::new(),
             properties: BTreeMap::new(),
@@ -713,6 +999,28 @@ impl<'a> Correspondence<'a> {
                     table_id.clone(),
                     "property correspondence is duplicate or incomplete".into(),
                 );
+            }
+            if profile == BehaviorProfile::RefListV1 {
+                let identity_column = actual.columns.get("UncedeSourceId");
+                let valid_column = identity_column.is_some_and(|column| {
+                    column.kind == "Text" && !column.is_formula && column.formula.trim().is_empty()
+                });
+                let reserved_mapping = mapping
+                    .properties
+                    .iter()
+                    .any(|property| property.destination_column == "UncedeSourceId");
+                let valid_values = mapping.rows.iter().all(|row| {
+                    actual
+                        .rows
+                        .get(&row.destination_row)
+                        .and_then(|fields| fields.get("UncedeSourceId"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(row.source_record.as_str())
+                });
+                if !valid_column || reserved_mapping || !valid_values {
+                    result.errors.entry(table_id.clone()).or_insert_with(||
+                        "v1 native source identity column metadata or values disagree with the mapped captured identities".into());
+                }
             }
         }
         result.identity_valid = source.tables.keys().all(|table_id| {
@@ -864,6 +1172,22 @@ fn compare_snapshot(
             let Some(column) = actual_table.columns.get(&mapping.destination_column) else {
                 return changed("reference column metadata is absent");
             };
+            if map.profile == BehaviorProfile::RefListV1 {
+                if column.is_formula {
+                    return changed("reference membership is stored in a formula column");
+                }
+                return references::compare(
+                    source_table
+                        .properties
+                        .get(property)
+                        .and_then(|p| p.target.as_deref()),
+                    targets,
+                    actual,
+                    &column.kind,
+                    source,
+                    map,
+                );
+            }
             if targets.len() > 1 {
                 return unresolved(
                     "multi-target relations are outside the initial reference family",
@@ -969,6 +1293,11 @@ fn check_capability(
             }
             for record_id in table.records.keys() {
                 for property in table.properties.keys() {
+                    if map.profile == BehaviorProfile::RefListV1
+                        && !source::supported_kind(&table.properties[property].kind)
+                    {
+                        continue;
+                    }
                     let result = compare_snapshot(
                         &Query::Field {
                             record: RecordRef {
@@ -1078,7 +1407,8 @@ fn reference_representation_counterexample(
     let Query::Reference { record, property } = query else {
         return None;
     };
-    if !destination.consistent()
+    if !map.profile.is_legacy()
+        || !destination.consistent()
         || destination.receipts.is_empty()
         || !map.errors.is_empty()
         || !map.gaps.is_empty()
@@ -1370,6 +1700,12 @@ fn check_trace(
         }
         let trace = request.source_traces.iter().find(|trace| {
             trace.capture == *request.capture
+                && trace
+                    .contract
+                    .as_ref()
+                    .is_none_or(|root| root == &request.candidate.contract)
+                && (request.contract.behavior_profile.is_legacy()
+                    || trace.contract.as_ref() == Some(&request.candidate.contract))
                 && trace.obligation == obligation.id
                 && trace.origin == EvidenceOrigin::Native
                 && trace.steps == steps
@@ -1377,7 +1713,12 @@ fn check_trace(
         let source_comparison = if source.manifest.origin != EvidenceOrigin::Native {
             Err("synthetic or imported source observations cannot establish a native source edit trace".to_owned())
         } else if let Some(trace) = trace {
-            match source::native_trace_queries(request.store, source, trace) {
+            match source::native_trace_queries_with_profile(
+                request.store,
+                source,
+                trace,
+                request.contract.behavior_profile,
+            ) {
                 Ok(values) => match request.store.put_json(trace) {
                     Ok(digest) => {
                         evidence.push(digest);
@@ -1440,3 +1781,9 @@ mod null_operand_tests;
 
 #[cfg(test)]
 mod contract_input_tests;
+
+#[cfg(test)]
+mod reference_profile_tests;
+
+#[cfg(test)]
+mod evaluation_storage_tests;

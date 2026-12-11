@@ -92,11 +92,12 @@ fn run(args: Args) -> Result<Verdict> {
         .probe_copy
         .as_deref()
         .map(|copy| {
-            DisposableDestinationSession::authorize_copy(
+            DisposableDestinationSession::authorize_copy_with_profile(
                 &store,
                 connection.clone(),
                 &candidate,
                 copy,
+                contract.behavior_profile,
             )
         })
         .transpose()?;

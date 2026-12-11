@@ -4,9 +4,11 @@
 //! Importing a synthetic fixture cannot promote it to native evidence.
 
 mod fixture;
+mod native_fixture;
 mod notion;
 mod provision;
 mod source_journal;
+mod source_property;
 mod source_trace;
 mod write_transport;
 
@@ -23,7 +25,10 @@ use uncede_artifact::{
 use url::Url;
 
 pub use fixture::import_fixture;
-pub use notion::{NotionConnection, capture_notion};
+pub use native_fixture::{
+    NativeFixtureSchema, ProvisionedNativeFixture, load_native_fixture, provision_native_fixture,
+};
+pub use notion::{NotionConnection, capture_notion, capture_notion_with_profile};
 pub use provision::{
     ParentPageGrant, ProvisionFixtureRequest, ProvisionedFixture, load_provisioned_fixture,
     provision_customers_tasks,
@@ -32,15 +37,20 @@ pub use source_trace::{
     DisposableSourceSession, RecordSourceTracesRequest, RecordedSourceTraces, TraceFailure,
     record_source_traces,
 };
+pub use write_transport::ApiReceipt as SourceRequestReceipt;
 
 pub const NOTION_API_VERSION: &str = "2026-12-01";
 pub(crate) const REDACTED: &str = "[REDACTED]";
+const CURSOR_COMMITMENTS: &str = "V1 pagination cursors are retained as sha256 commitments; original continuation bytes are not retained";
+const CURSOR_TRANSFORMATION: &str =
+    "Opaque pagination cursors replaced by sha256 commitments; continuation bytes are not retained";
 
 /// Every native collection has finite traversal, memory, retry, and time budgets.
 #[derive(Clone, Debug)]
 pub struct CaptureBounds {
     pub max_data_sources: usize,
     pub max_pages_per_enumeration: u32,
+    pub property_page_size: u32,
     pub max_rows: usize,
     pub max_properties_per_data_source: usize,
     pub max_requests: usize,
@@ -56,6 +66,7 @@ impl Default for CaptureBounds {
         Self {
             max_data_sources: 16,
             max_pages_per_enumeration: 256,
+            property_page_size: 100,
             max_rows: 10_000,
             max_properties_per_data_source: 512,
             max_requests: 10_000,
@@ -77,6 +88,10 @@ impl CaptureBounds {
         ensure!(
             (1..=10_000).contains(&self.max_pages_per_enumeration),
             "invalid page budget"
+        );
+        ensure!(
+            (1..=100).contains(&self.property_page_size),
+            "property page size must be 1..=100"
         );
         ensure!(
             (1..=1_000_000).contains(&self.max_rows),
@@ -196,6 +211,15 @@ pub fn validate_capture(capture: &SealedCapture) -> Result<()> {
         }
     }
     for receipt in &capture.manifest.observations {
+        let cursor_commitments = capture
+            .manifest
+            .assumptions
+            .iter()
+            .any(|a| a == CURSOR_COMMITMENTS)
+            && receipt
+                .transformations
+                .iter()
+                .any(|t| t == CURSOR_TRANSFORMATION);
         ensure!(
             receipt.observed_ms >= capture.manifest.interval.started_ms
                 && receipt.observed_ms <= capture.manifest.interval.finished_ms,
@@ -280,7 +304,7 @@ pub fn validate_capture(capture: &SealedCapture) -> Result<()> {
             );
         }
         if let Some(body) = &receipt.request.body {
-            ensure_redacted(body)?;
+            ensure_redacted(body, cursor_commitments)?;
         }
         for (key, values) in &receipt.request.query {
             ensure!(
@@ -292,13 +316,14 @@ pub fn validate_capture(capture: &SealedCapture) -> Result<()> {
             );
             if sensitive_key(key) {
                 ensure!(
-                    values.iter().all(|value| value == REDACTED),
+                    values.iter().all(|value| value == REDACTED
+                        || cursor_commitments && key == "start_cursor" && cursor_commitment(value)),
                     "sensitive query metadata retained"
                 );
             }
         }
         let body: Value = capture.store.read_json(&receipt.response.body)?;
-        ensure_redacted(&body)?;
+        ensure_redacted(&body, cursor_commitments)?;
     }
     Ok(())
 }
@@ -493,30 +518,40 @@ pub(crate) fn redact(value: &mut Value, secret: Option<&str>, paths: &mut Vec<St
     walk(value, secret, "", paths, true);
 }
 
-fn ensure_redacted(value: &Value) -> Result<()> {
-    fn inspect(value: &Value, metadata: bool) -> Result<()> {
+fn cursor_commitment(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|digest| digest.parse::<Digest>().is_ok())
+}
+
+fn ensure_redacted(value: &Value, cursor_commitments: bool) -> Result<()> {
+    fn inspect(value: &Value, metadata: bool, cursor_commitments: bool) -> Result<()> {
         match value {
             Value::Object(map) => {
                 for (key, item) in map {
                     if metadata && sensitive_key(key) {
                         ensure!(
-                            item.is_null() || item.as_str() == Some(REDACTED),
+                            item.is_null()
+                                || item.as_str() == Some(REDACTED)
+                                || cursor_commitments
+                                    && matches!(key.as_str(), "start_cursor" | "next_cursor")
+                                    && item.as_str().is_some_and(cursor_commitment),
                             "sensitive observation metadata retained"
                         );
                     }
-                    inspect(item, metadata && key != "properties")?;
+                    inspect(item, metadata && key != "properties", cursor_commitments)?;
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    inspect(item, metadata)?;
+                    inspect(item, metadata, cursor_commitments)?;
                 }
             }
             _ => {}
         }
         Ok(())
     }
-    inspect(value, true)
+    inspect(value, true, cursor_commitments)
 }
 
 pub(crate) fn retained_headers(input: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -581,6 +616,6 @@ mod tests {
         assert_eq!(value["properties"]["session_id"]["id"], "sess");
         assert!(!value.to_string().contains("runtime-secret-key"));
         assert!(!changes.join(" ").contains("runtime-secret-key"));
-        ensure_redacted(&value).unwrap();
+        ensure_redacted(&value, false).unwrap();
     }
 }

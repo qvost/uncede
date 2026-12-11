@@ -448,6 +448,11 @@ pub enum Edit {
         property: String,
         target: Option<RecordRef>,
     },
+    SetReferences {
+        record: RecordRef,
+        property: String,
+        targets: Vec<RecordRef>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -500,10 +505,49 @@ pub struct FeatureInventoryItem {
 pub struct BehaviorContract {
     pub format_version: u32,
     pub capture: Digest,
+    #[serde(default, skip_serializing_if = "BehaviorProfile::is_legacy")]
+    pub behavior_profile: BehaviorProfile,
     pub obligations: Vec<Obligation>,
     pub inventory: Vec<FeatureInventoryItem>,
     #[serde(default, skip_serializing_if = "ContractInputs::is_default")]
     pub inputs: ContractInputs,
+}
+
+/// Closed declarations of supported behavior, without vendor interpretation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BehaviorProfile {
+    #[default]
+    #[serde(rename = "v0-single-ref-int32-double")]
+    LegacyV0,
+    #[serde(rename = "v1-reflist-int32-double")]
+    RefListV1,
+}
+
+impl BehaviorProfile {
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::LegacyV0
+    }
+}
+
+impl std::str::FromStr for BehaviorProfile {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "v0-single-ref-int32-double" => Ok(Self::LegacyV0),
+            "v1-reflist-int32-double" => Ok(Self::RefListV1),
+            _ => Err(format!("unsupported behavior profile: {value}")),
+        }
+    }
+}
+
+impl std::fmt::Display for BehaviorProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::LegacyV0 => "v0-single-ref-int32-double",
+            Self::RefListV1 => "v1-reflist-int32-double",
+        })
+    }
 }
 
 /// Literal edit inputs select a bounded scenario, never its expected answers.
@@ -586,6 +630,8 @@ pub struct CandidateManifest {
 pub struct SourceTraceEvidence {
     pub format_version: u32,
     pub capture: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<Digest>,
     pub origin: EvidenceOrigin,
     pub obligation: String,
     pub steps: Vec<TraceStep>,
@@ -606,6 +652,29 @@ pub struct BackupManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_profile_is_omitted_and_declared_profiles_are_closed() {
+        let legacy = format!(
+            "{{\"format_version\":1,\"capture\":\"{}\",\"obligations\":[],\"inventory\":[]}}",
+            Digest::of(b"legacy")
+        );
+        let contract: BehaviorContract = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(contract.behavior_profile, BehaviorProfile::LegacyV0);
+        assert_eq!(serde_json::to_string(&contract).unwrap(), legacy);
+        let mut value: Value = serde_json::from_str(&legacy).unwrap();
+        value["behavior_profile"] = Value::from("v0-single-ref-int32-double");
+        let explicit: BehaviorContract = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_string(&explicit).unwrap(), legacy);
+        value["behavior_profile"] = Value::from("v1-reflist-int32-double");
+        let expanded: BehaviorContract = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(expanded.behavior_profile, BehaviorProfile::RefListV1);
+        assert_eq!(serde_json::to_value(&expanded).unwrap(), value);
+        for unknown in [Value::Null, Value::from("v2"), Value::from(1)] {
+            value["behavior_profile"] = unknown;
+            assert!(serde_json::from_value::<BehaviorContract>(value.clone()).is_err());
+        }
+    }
 
     #[test]
     fn malformed_digests_cannot_be_deserialized_into_paths() {

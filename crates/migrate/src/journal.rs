@@ -2,7 +2,7 @@ use crate::{
     grist::{
         GristConnection, Head, MAX_JSON_REQUEST_BYTES, RemoteColumn, RemoteState, RemoteTable,
     },
-    lower::{Column, ColumnKind, DesiredRow, Plan, PlannedTable},
+    lower::{Column, ColumnKind, DesiredRow, Plan, PlannedTable, reference_insert_order},
     numeric::number_equal,
 };
 use anyhow::{Context, Result, ensure};
@@ -15,7 +15,11 @@ use std::{
     fs::{self, File, OpenOptions},
     path::Path,
 };
-use uncede_artifact::{Digest, now_ms};
+use uncede_artifact::{BehaviorProfile, Digest, now_ms};
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -32,6 +36,8 @@ pub(crate) enum Effect {
         table: String,
         columns: Vec<Column>,
         rows: Vec<DesiredRow>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_references: bool,
     },
     PatchReferences {
         table: String,
@@ -70,6 +76,7 @@ fn reference_sizing_state(table: &PlannedTable, rows: &[DesiredRow]) -> RemoteSt
                     .or_insert_with(|| match column.kind {
                         ColumnKind::Double { .. } => reserve.clone(),
                         ColumnKind::Reference { .. } => json!(0),
+                        ColumnKind::ReferenceList { .. } => Value::Null,
                         _ => Value::Null,
                     });
             }
@@ -91,9 +98,10 @@ fn append_row_batch(
     result: &mut Vec<Effect>,
     table: &PlannedTable,
     rows: &[DesiredRow],
-    references: bool,
+    patch_references: bool,
+    include_references: bool,
 ) -> Result<()> {
-    let effect = if references {
+    let effect = if patch_references {
         Effect::PatchReferences {
             table: table.mapping.destination_table.clone(),
             rows: rows.to_vec(),
@@ -103,9 +111,10 @@ fn append_row_batch(
             table: table.mapping.destination_table.clone(),
             columns: table.columns.clone(),
             rows: rows.to_vec(),
+            include_references,
         }
     };
-    let before = if references {
+    let before = if patch_references {
         reference_sizing_state(table, rows)
     } else {
         empty_state()
@@ -119,8 +128,8 @@ fn append_row_batch(
         "a single destination row exceeds the 1 MiB request bound, including conditional reference preconditions"
     );
     let (left, right) = rows.split_at(rows.len() / 2);
-    append_row_batch(result, table, left, references)?;
-    append_row_batch(result, table, right, references)
+    append_row_batch(result, table, left, patch_references, include_references)?;
+    append_row_batch(result, table, right, patch_references, include_references)
 }
 
 pub(crate) fn effects(plan: &Plan) -> Result<Vec<Effect>> {
@@ -131,14 +140,14 @@ pub(crate) fn effects(plan: &Plan) -> Result<Vec<Effect>> {
             columns: table
                 .columns
                 .iter()
-                .filter(|c| !matches!(c.kind, ColumnKind::Reference { .. }))
+                .filter(|c| c.kind.reference_default().is_none())
                 .cloned()
                 .collect(),
         });
     }
     for table in &plan.tables {
         for column in &table.columns {
-            if matches!(column.kind, ColumnKind::Reference { .. }) {
+            if column.kind.reference_default().is_some() {
                 result.push(Effect::AddColumn {
                     table: table.mapping.destination_table.clone(),
                     column: column.clone(),
@@ -146,20 +155,33 @@ pub(crate) fn effects(plan: &Plan) -> Result<Vec<Effect>> {
             }
         }
     }
-    for table in &plan.tables {
-        for rows in table.rows.chunks(MAX_BATCH_ROWS) {
-            append_row_batch(&mut result, table, rows, false)?;
+    if plan.behavior_profile == BehaviorProfile::RefListV1 {
+        for index in reference_insert_order(&plan.tables)? {
+            let table = &plan.tables[index];
+            for rows in table.rows.chunks(MAX_BATCH_ROWS) {
+                append_row_batch(&mut result, table, rows, false, true)?;
+            }
         }
-    }
-    for table in &plan.tables {
-        let rows: Vec<_> = table
-            .rows
-            .iter()
-            .filter(|r| r.references.values().any(|v| v.as_i64() != Some(0)))
-            .cloned()
-            .collect();
-        for rows in rows.chunks(MAX_BATCH_ROWS) {
-            append_row_batch(&mut result, table, rows, true)?;
+    } else {
+        for table in &plan.tables {
+            for rows in table.rows.chunks(MAX_BATCH_ROWS) {
+                append_row_batch(&mut result, table, rows, false, false)?;
+            }
+        }
+        for table in &plan.tables {
+            let rows: Vec<_> = table
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.references
+                        .values()
+                        .any(|v| !v.is_null() && v.as_i64() != Some(0))
+                })
+                .cloned()
+                .collect();
+            for rows in rows.chunks(MAX_BATCH_ROWS) {
+                append_row_batch(&mut result, table, rows, true, false)?;
+            }
         }
     }
     for effect in &result {
@@ -202,6 +224,7 @@ impl Effect {
                 table,
                 columns,
                 rows,
+                include_references,
             } => {
                 let fields: BTreeMap<_, _> = columns
                     .iter()
@@ -210,13 +233,15 @@ impl Effect {
                         let values: Vec<_> = rows
                             .iter()
                             .map(|row| {
-                                row.fields.get(&column.id).cloned().unwrap_or_else(|| {
-                                    if matches!(column.kind, ColumnKind::Reference { .. }) {
-                                        json!(0)
-                                    } else {
-                                        Value::Null
-                                    }
-                                })
+                                let reference = include_references
+                                    .then(|| row.references.get(&column.id))
+                                    .flatten()
+                                    .cloned();
+                                reference
+                                    .or_else(|| row.fields.get(&column.id).cloned())
+                                    .unwrap_or_else(|| {
+                                        column.kind.reference_default().unwrap_or(Value::Null)
+                                    })
                             })
                             .collect();
                         (column.id.clone(), values)
@@ -453,6 +478,10 @@ impl Journal {
                 continue;
             }
             connection.private_document(document, owner)?;
+            let stored_before = before
+                .as_ref()
+                .map(|value| serde_json::from_str::<RemoteState>(value))
+                .transpose()?;
             let current = if before.is_none() && verified_in_process {
                 let verified = previous
                     .as_ref()
@@ -462,20 +491,29 @@ impl Journal {
                     "candidate changed outside migration; preserve edits and replan"
                 );
                 verified.clone()
+            } else if let Some(stored) = &stored_before {
+                // A matching head means no action was applied since this effect's
+                // before state was observed. Reuse the stored state instead of a
+                // full observe. If the head differs, do a full observe so the
+                // reconciliation path can compare complete states.
+                if connection.head(document)? == stored.head {
+                    stored.clone()
+                } else {
+                    connection.observe(document)?
+                }
             } else {
                 connection.observe(document)?
             };
-            let before: RemoteState = if let Some(value) = before {
-                let before = serde_json::from_str(&value)?;
-                if current != before {
-                    verify_transition(&before, &current, effect)
+            let before: RemoteState = if let Some(stored) = stored_before {
+                if current != stored {
+                    verify_transition(&stored, &current, effect)
                         .context("ambiguous write does not reconcile; candidate is stale")?;
                     self.complete(index, &current, None)?;
                     previous = Some(current);
                     verified_in_process = true;
                     continue;
                 }
-                before
+                stored
             } else {
                 if let Some(previous) = &previous {
                     ensure!(
@@ -507,10 +545,19 @@ impl Journal {
         }
         if let Some(expected) = previous {
             connection.private_document(document, owner)?;
-            ensure!(
-                connection.observe(document)? == expected,
-                "completed candidate changed; recheck instead of rerunning writes"
-            );
+            if verified_in_process {
+                // The last effect was observed and verified in this process.
+                // A matching head proves no further action was applied.
+                ensure!(
+                    connection.head(document)? == expected.head,
+                    "completed candidate changed; recheck instead of rerunning writes"
+                );
+            } else {
+                ensure!(
+                    connection.observe(document)? == expected,
+                    "completed candidate changed; recheck instead of rerunning writes"
+                );
+            }
         }
         Ok(())
     }
@@ -628,7 +675,12 @@ fn verify_transition(before: &RemoteState, after: &RemoteState, effect: &Effect)
                 "new reference column differs from intended schema"
             );
         }
-        Effect::InsertRows { columns, rows, .. } => {
+        Effect::InsertRows {
+            columns,
+            rows,
+            include_references,
+            ..
+        } => {
             let previous = before
                 .tables
                 .get(table)
@@ -660,13 +712,13 @@ fn verify_transition(before: &RemoteState, after: &RemoteState, effect: &Effect)
                     if matches!(column.kind, ColumnKind::Double { .. }) {
                         continue;
                     }
-                    let expected = row.fields.get(&column.id).cloned().unwrap_or_else(|| {
-                        if matches!(column.kind, ColumnKind::Reference { .. }) {
-                            json!(0)
-                        } else {
-                            Value::Null
-                        }
-                    });
+                    let reference = include_references
+                        .then(|| row.references.get(&column.id))
+                        .flatten()
+                        .cloned();
+                    let expected = reference
+                        .or_else(|| row.fields.get(&column.id).cloned())
+                        .unwrap_or_else(|| column.kind.reference_default().unwrap_or(Value::Null));
                     ensure!(
                         fields
                             .get(&column.id)
@@ -717,6 +769,69 @@ fn verify_transition(before: &RemoteState, after: &RemoteState, effect: &Effect)
 mod tests {
     use super::*;
     use crate::grist::{Head, RemoteTable};
+    use crate::lower::{DestinationRowOrder, PlannedTable};
+
+    fn table(
+        source: &str,
+        destination: &str,
+        columns: Vec<Column>,
+        rows: Vec<DesiredRow>,
+    ) -> PlannedTable {
+        PlannedTable {
+            mapping: uncede_artifact::TableMapping {
+                source_data_source: source.into(),
+                destination_table: destination.into(),
+                properties: Vec::new(),
+                rows: rows
+                    .iter()
+                    .map(|row| uncede_artifact::RowMapping {
+                        source_record: format!("{source}-{}", row.id),
+                        destination_row: row.id,
+                    })
+                    .collect(),
+            },
+            columns,
+            rows,
+        }
+    }
+
+    fn column(id: &str, kind: ColumnKind) -> Column {
+        Column {
+            id: id.into(),
+            label: id.into(),
+            kind,
+        }
+    }
+
+    fn reflist_plan(tables: Vec<PlannedTable>) -> Plan {
+        Plan {
+            format_version: 1,
+            capture: Digest::of(b"capture"),
+            contract: Digest::of(b"contract"),
+            behavior_profile: uncede_artifact::BehaviorProfile::RefListV1,
+            compiler: "authored test".into(),
+            rules: "authored test".into(),
+            destination_row_order: DestinationRowOrder::SourceId,
+            materialize_unsupported_formulas: false,
+            blockers: Vec::new(),
+            disclosures: Vec::new(),
+            tables,
+        }
+    }
+
+    fn inserted_rows(plan: &Plan) -> Vec<(String, Value)> {
+        effects(plan)
+            .unwrap()
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::InsertRows { table, .. } => {
+                    Some((table.clone(), effect.action(&empty_state()).unwrap()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn reconciliation_compares_decimal_values_without_integer_rounding() {
         let value = |text: &str| serde_json::from_str::<Value>(text).unwrap();
@@ -779,6 +894,7 @@ mod tests {
                 fields: BTreeMap::from([("Name".into(), json!("Acme"))]),
                 references: BTreeMap::new(),
             }],
+            include_references: false,
         };
         assert!(verify_transition(&state(2, ""), &state(3, "Acme"), &effect).is_ok());
         assert!(verify_transition(&state(2, ""), &state(3, "Owner edit"), &effect).is_err());
@@ -795,5 +911,158 @@ mod tests {
         assert!(journal.bind("plan", &Digest::of(b"b")).is_err());
         drop(journal);
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn reflist_values_are_inserted_without_becoming_bulk_update_match_keys() {
+        let people = table(
+            "people",
+            "People",
+            vec![column("UncedeSourceId", ColumnKind::Text)],
+            vec![DesiredRow {
+                id: 25,
+                fields: BTreeMap::from([("UncedeSourceId".into(), json!("person-25"))]),
+                references: BTreeMap::new(),
+            }],
+        );
+        let projects = table(
+            "projects",
+            "Projects",
+            vec![
+                column("UncedeSourceId", ColumnKind::Text),
+                column(
+                    "P3",
+                    ColumnKind::ReferenceList {
+                        table: "People".into(),
+                    },
+                ),
+            ],
+            vec![DesiredRow {
+                id: 1,
+                fields: BTreeMap::from([("UncedeSourceId".into(), json!("project-1"))]),
+                references: BTreeMap::from([("P3".into(), json!(["L", 1, 25]))]),
+            }],
+        );
+        let plan = reflist_plan(vec![people, projects]);
+        let effects = effects(&plan).unwrap();
+        let rows = inserted_rows(&plan);
+        assert_eq!(
+            rows.iter()
+                .map(|(table, _)| table.as_str())
+                .collect::<Vec<_>>(),
+            ["People", "Projects"]
+        );
+        let project_action = &rows[1].1;
+        assert_eq!(project_action[0], "BulkAddRecord");
+        assert_eq!(project_action[3]["P3"], json!([["L", 1, 25]]));
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::PatchReferences { .. })),
+            "v1 RefList values must not be used as BulkAddOrUpdateRecord match keys"
+        );
+    }
+
+    #[test]
+    fn reflist_row_writes_follow_target_dependencies() {
+        let orders = table(
+            "orders",
+            "Orders",
+            vec![
+                column("UncedeSourceId", ColumnKind::Text),
+                column(
+                    "P1",
+                    ColumnKind::ReferenceList {
+                        table: "Lines".into(),
+                    },
+                ),
+            ],
+            vec![DesiredRow {
+                id: 1,
+                fields: BTreeMap::from([("UncedeSourceId".into(), json!("order-1"))]),
+                references: BTreeMap::from([("P1".into(), json!(["L", 101, 102]))]),
+            }],
+        );
+        let lines = table(
+            "lines",
+            "Lines",
+            vec![
+                column("UncedeSourceId", ColumnKind::Text),
+                column(
+                    "P2",
+                    ColumnKind::ReferenceList {
+                        table: "Products".into(),
+                    },
+                ),
+            ],
+            vec![DesiredRow {
+                id: 101,
+                fields: BTreeMap::from([("UncedeSourceId".into(), json!("line-101"))]),
+                references: BTreeMap::from([("P2".into(), json!(["L", 201]))]),
+            }],
+        );
+        let products = table(
+            "products",
+            "Products",
+            vec![column("UncedeSourceId", ColumnKind::Text)],
+            vec![DesiredRow {
+                id: 201,
+                fields: BTreeMap::from([("UncedeSourceId".into(), json!("product-201"))]),
+                references: BTreeMap::new(),
+            }],
+        );
+        let plan = reflist_plan(vec![orders, lines, products]);
+        let rows = inserted_rows(&plan);
+        assert_eq!(
+            rows.iter()
+                .map(|(table, _)| table.as_str())
+                .collect::<Vec<_>>(),
+            ["Products", "Lines", "Orders"]
+        );
+        assert_eq!(rows[1].1[3]["P2"], json!([["L", 201]]));
+        assert_eq!(rows[2].1[3]["P1"], json!([["L", 101, 102]]));
+    }
+
+    #[test]
+    fn cyclic_reflist_dependencies_are_blocked_instead_of_patched_without_a_guard() {
+        let left = table(
+            "left",
+            "Left",
+            vec![
+                column("UncedeSourceId", ColumnKind::Text),
+                column(
+                    "P1",
+                    ColumnKind::ReferenceList {
+                        table: "Right".into(),
+                    },
+                ),
+            ],
+            vec![DesiredRow {
+                id: 1,
+                fields: BTreeMap::from([("UncedeSourceId".into(), json!("left-1"))]),
+                references: BTreeMap::from([("P1".into(), json!(["L", 1]))]),
+            }],
+        );
+        let right = table(
+            "right",
+            "Right",
+            vec![
+                column("UncedeSourceId", ColumnKind::Text),
+                column(
+                    "P2",
+                    ColumnKind::ReferenceList {
+                        table: "Left".into(),
+                    },
+                ),
+            ],
+            vec![DesiredRow {
+                id: 1,
+                fields: BTreeMap::from([("UncedeSourceId".into(), json!("right-1"))]),
+                references: BTreeMap::from([("P2".into(), json!(["L", 1]))]),
+            }],
+        );
+        let plan = reflist_plan(vec![left, right]);
+        let error = effects(&plan).unwrap_err().to_string();
+        assert!(error.contains("contain a cycle"), "{error}");
     }
 }

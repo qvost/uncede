@@ -87,7 +87,20 @@ impl GristReadConnection {
         segments: &[&str],
         receipts: &mut Vec<Digest>,
     ) -> Result<Value> {
-        let url = self.url(segments)?;
+        self.get_format(store, segments, receipts, false)
+    }
+
+    fn get_format(
+        &self,
+        store: &ObjectStore,
+        segments: &[&str],
+        receipts: &mut Vec<Digest>,
+        typed: bool,
+    ) -> Result<Value> {
+        let mut url = self.url(segments)?;
+        if typed {
+            url.query_pairs_mut().append_pair("cellFormat", "typed");
+        }
         let mut request = self.client.get(url.clone());
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
@@ -105,7 +118,11 @@ impl GristReadConnection {
             "Grist response exceeds observation size limit"
         );
         let body = store.put(&bytes)?;
-        let receipt = store.put_json(&json!({"format_version":FORMAT_VERSION,"kind":"grist_read","method":"GET","path":url.path(),"status":status.as_u16(),"observed_ms":now_ms(),"body":body}))?;
+        let mut receipt = json!({"format_version":FORMAT_VERSION,"kind":"grist_read","method":"GET","path":url.path(),"status":status.as_u16(),"observed_ms":now_ms(),"body":body});
+        if typed {
+            receipt["query"] = json!({"cellFormat":["typed"]});
+        }
+        let receipt = store.put_json(&receipt)?;
         receipts.push(receipt);
         ensure!(
             status.is_success(),
@@ -113,6 +130,22 @@ impl GristReadConnection {
             status.as_u16()
         );
         serde_json::from_slice(&bytes).context("Grist observation is not JSON")
+    }
+
+    pub(crate) fn records(
+        &self,
+        store: &ObjectStore,
+        document: &str,
+        table: &str,
+        receipts: &mut Vec<Digest>,
+        profile: BehaviorProfile,
+    ) -> Result<Value> {
+        self.get_format(
+            store,
+            &["api", "docs", document, "tables", table, "records"],
+            receipts,
+            profile == BehaviorProfile::RefListV1,
+        )
     }
 
     pub(crate) fn patch_cell(
@@ -149,10 +182,11 @@ impl GristReadConnection {
         Ok(())
     }
 
-    pub(crate) fn observe(
+    pub(crate) fn observe_with_profile(
         &self,
         store: &ObjectStore,
         candidate: &CandidateManifest,
+        behavior: BehaviorProfile,
     ) -> Result<ObservedDestination> {
         self.validate_destination(&candidate.destination)?;
         let document = &candidate.destination.document_id;
@@ -191,11 +225,7 @@ impl GristReadConnection {
                 &["api", "docs", document, "tables", table, "columns"],
                 &mut receipts,
             );
-            let records = self.get(
-                store,
-                &["api", "docs", document, "tables", table, "records"],
-                &mut receipts,
-            );
+            let records = self.records(store, document, table, &mut receipts, behavior);
             match (columns, records) {
                 (Ok(columns), Ok(records)) => match ObservedTable::parse(&columns, &records) {
                     Ok(actual) => {
