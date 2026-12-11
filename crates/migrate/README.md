@@ -31,7 +31,11 @@ Unsupported formula materialization requires an explicit request and records a `
 
 `run.lock` permits one writer. A local SQLite journal uses WAL and full synchronization. Before remote writes, the journal persists the plan digest, destination binding, owner, desired effects, and row allocations.
 
-The write sequence creates tables, adds reference columns, inserts rows with explicit IDs, and then reconstructs references. Each effect records its destination state before the request. An interrupted request is reconciled against actual state before any retry.
+The write sequence creates tables, adds reference columns, and inserts rows with explicit IDs. The legacy profile then reconstructs references through conditional updates. The v1 profile inserts complete reference-list values in dependency order.
+
+Ordered effects share native action bundles capped at 1 MiB. The journal stores each batch's exact request digest and destination state before sending it. One native receipt binds the complete ordered bundle to one head transition. Aggregate verification checks the resulting state before one SQLite transaction completes all members. Conditional reference updates keep separate observation boundaries.
+
+On restart, an unchanged head permits retry of the exact recorded request. A complete matching transition is reconciled without repeating writes. Partial results, conflicting receipts, or unrelated edits stop recovery. Older effect journals are recovered as singleton batches.
 
 Reference updates use native `BulkAddOrUpdateRecord` with the previously observed row fields as predicates, `add=false`, and `on_many=none`. A racing owner edit prevents the affected row from matching. Unexpected state changes stop the run and preserve the edit.
 
@@ -55,4 +59,4 @@ Backup publication is atomic and refuses to overwrite an existing file. The SQLi
 
 The focused suite runs with `cargo test -p uncede-migrate --lib`. Strict linting runs with `cargo clippy -p uncede-migrate --all-targets -- -D warnings`.
 
-The HTTP fault fixtures are synthetic protocol tests. They cover lost responses, duplicate prevention, an edit between observation and reference writes, stale state, ambiguous creation, isolation, evidence reconstruction, destination row allocation order, null operand blocking and materialization, and explicit formula materialization. They do not establish native Grist or Notion compatibility. Native integration receipts are retained separately by the project integration workflow.
+The HTTP fault fixtures are synthetic protocol tests. They cover lost responses, duplicate prevention, ordered batches, durable intent before HTTP, aggregate transition validation, legacy singleton recovery, an edit between observation and reference writes, stale state, ambiguous creation, isolation, evidence reconstruction, destination row allocation order, null operand blocking and materialization, and explicit formula materialization. They do not establish native Grist or Notion compatibility. The [10,000-task batching campaign](../../docs/benchmarks/migration-batching.md) measures the legacy profile against a native Grist destination with synthetic source data.

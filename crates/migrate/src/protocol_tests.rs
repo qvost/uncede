@@ -526,13 +526,27 @@ enum Fault {
     OversizeNativePrecondition,
     RejectRefListPrecondition,
     ConflictingCreationMarker,
+    PartialBundle,
+    PartialBundleError,
+    PartialBundleLost,
+    UnexpectedBundleHead,
+    MismatchedReceiptNumber,
+    MismatchedReceiptHash,
+    LoseObservationAfterBundle,
+    UnrelatedBundleChange,
 }
 
 #[derive(Default)]
 struct State {
     document: bool,
     create_calls: usize,
+    // Counts submitted user actions so the creation controls retain their
+    // assertions about exactly which writes were attempted. Bundles are HTTP calls.
     apply_calls: usize,
+    bundle_calls: usize,
+    row_writes: BTreeMap<(String, i64), usize>,
+    table_creates: BTreeMap<String, usize>,
+    observation_lost: bool,
     number: u64,
     tables: BTreeMap<String, FixtureTable>,
     private: bool,
@@ -540,6 +554,7 @@ struct State {
     injected_owner_edit: bool,
     requests: usize,
     apply_bodies: Vec<Value>,
+    journal_at_apply: Option<PathBuf>,
     create_body: Value,
     metadata: Value,
     workspace_org: i64,
@@ -618,7 +633,10 @@ impl Server {
                     }
                     ("GET", "/api/docs/doc1/access") => {
                         if matches!(fault, Fault::ConcurrentBetweenEffects)
-                            && state.apply_calls == 4
+                            && state
+                                .tables
+                                .get("Customers")
+                                .is_some_and(|table| !table.1.is_empty())
                             && !state.injected_owner_edit
                         {
                             state
@@ -662,6 +680,13 @@ impl Server {
                         json!({"states":[{"n":state.number,"h":format!("hash{}",state.number)}]})
                     }
                     ("GET", "/api/docs/doc1/tables") => {
+                        if matches!(fault, Fault::LoseObservationAfterBundle)
+                            && state.bundle_calls > 0
+                            && !state.observation_lost
+                        {
+                            state.observation_lost = true;
+                            continue;
+                        }
                         state.table_inventory_reads += 1;
                         if state.change_head_on_inventory {
                             state.number += 1;
@@ -669,108 +694,13 @@ impl Server {
                         json!({"tables":state.tables.keys().map(|id|json!({"id":id})).collect::<Vec<_>>()})
                     }
                     ("POST", "/api/docs/doc1/apply") => {
-                        state.apply_calls += 1;
-                        state.apply_bodies.push(body.clone());
-                        let action = &body[0];
-                        let rejected_reflist_precondition =
-                            matches!(fault, Fault::RejectRefListPrecondition)
-                                && action[0] == "BulkAddOrUpdateRecord"
-                                && action[2].as_object().is_some_and(|require| {
-                                    require.values().any(|values| {
-                                        values.as_array().is_some_and(|rows| {
-                                            rows.iter().any(|value| {
-                                                value.as_array().is_some_and(|items| {
-                                                    items.first().and_then(Value::as_str)
-                                                        == Some("L")
-                                                })
-                                            })
-                                        })
-                                    })
-                                });
-                        if rejected_reflist_precondition {
-                            status = 500;
-                            json!({"error":"authored control: RefList equality predicate rejected"})
-                        } else {
-                            let is_customer_rows =
-                                action[0] == "BulkAddRecord" && action[1] == "Customers";
-                            if is_customer_rows && matches!(fault, Fault::LoseApplyBeforeEffect) {
-                                let customer_apply_count = state
-                                    .apply_bodies
-                                    .iter()
-                                    .filter(|body| {
-                                        body[0][0] == "BulkAddRecord" && body[0][1] == "Customers"
-                                    })
-                                    .count();
-                                if customer_apply_count == 1 {
-                                    continue;
-                                }
-                            }
-                            if matches!(fault, Fault::ConcurrentBeforeReferenceWrite)
-                                && action[0] == "BulkAddOrUpdateRecord"
-                            {
-                                state
-                                    .tables
-                                    .get_mut("Tasks")
-                                    .unwrap()
-                                    .1
-                                    .get_mut(&1)
-                                    .unwrap()
-                                    .insert("P1".into(), json!(1));
-                                state.number += 1;
-                            }
-                            simulate_protocol_action(&mut state, action);
-                            if matches!(fault, Fault::OversizeNativePrecondition)
-                                && action[0] == "BulkAddRecord"
-                                && action[1] == "Tasks"
-                            {
-                                state
-                                    .tables
-                                    .get_mut("Tasks")
-                                    .unwrap()
-                                    .1
-                                    .get_mut(&1)
-                                    .unwrap()
-                                    .insert("manualSort".into(), json!("x".repeat(1024 * 1024)));
-                            }
-                            state.number += 1;
-                            if matches!(fault, Fault::ConcurrentDuringRefListInsert)
-                                && action[0] == "BulkAddRecord"
-                                && action[1] == "Tasks"
-                            {
-                                let id = action[2][0].as_i64().unwrap();
-                                state
-                                    .tables
-                                    .get_mut("Tasks")
-                                    .unwrap()
-                                    .1
-                                    .get_mut(&id)
-                                    .unwrap()
-                                    .insert("P1".into(), json!(["L", 2]));
-                                state.number += 1;
-                            }
-                            let is_customer_rows =
-                                action[0] == "BulkAddRecord" && action[1] == "Customers";
-                            if is_customer_rows
-                                && matches!(
-                                    fault,
-                                    Fault::LoseRowWrite | Fault::ConcurrentAfterRowWrite
-                                )
-                            {
-                                if matches!(fault, Fault::ConcurrentAfterRowWrite) {
-                                    state
-                                        .tables
-                                        .get_mut("Customers")
-                                        .unwrap()
-                                        .1
-                                        .get_mut(&1)
-                                        .unwrap()
-                                        .insert("P1".into(), json!("Owner edit"));
-                                    state.number += 1;
-                                }
-                                continue;
-                            }
-                            json!({"actionNum":state.number,"actionHash":format!("hash{}",state.number),"retValues":[],"isModification":true})
-                        }
+                        let Some((bundle_status, result)) =
+                            apply_protocol_bundle(&mut state, &body, fault)
+                        else {
+                            continue;
+                        };
+                        status = bundle_status;
+                        result
                     }
                     _ => {
                         let segments: Vec<_> = path.split('/').collect();
@@ -881,6 +811,158 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Value)> {
     Some((method, path, body))
 }
 
+fn is_customer_insert(action: &Value) -> bool {
+    action[0] == "BulkAddRecord" && action[1] == "Customers"
+}
+
+fn apply_protocol_bundle(state: &mut State, body: &Value, fault: Fault) -> Option<(u16, Value)> {
+    let actions = body.as_array().unwrap();
+    assert!(!actions.is_empty());
+    if let Some(path) = &state.journal_at_apply {
+        let db =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let (digest, before, members, pending): (String, String, usize, usize) = db.query_row(
+            "SELECT b.request_digest,b.before_state,(SELECT count(*) FROM batch_members WHERE batch_seq=b.seq),(SELECT count(*) FROM effects e JOIN batch_members m ON e.seq=m.effect_seq WHERE m.batch_seq=b.seq AND e.completed=0 AND e.before_state IS b.before_state AND e.after_state IS NULL AND e.receipt IS NULL) FROM batches b WHERE b.completed=0 AND b.before_state IS NOT NULL AND b.receipt IS NULL",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            digest,
+            Digest::of(&serde_json::to_vec(body).unwrap()).as_str()
+        );
+        let before: grist::RemoteState = serde_json::from_str(&before).unwrap();
+        assert_eq!(before.head.number, state.number);
+        assert_eq!(before.head.hash, format!("hash{}", state.number));
+        assert_eq!(members, actions.len());
+        assert_eq!(pending, members);
+    }
+    state.bundle_calls += 1;
+    state.apply_calls += actions.len();
+    state.apply_bodies.push(body.clone());
+    let customer_insert = actions.iter().any(is_customer_insert);
+    if customer_insert
+        && matches!(fault, Fault::LoseApplyBeforeEffect)
+        && state
+            .apply_bodies
+            .iter()
+            .filter(|body| body.as_array().unwrap().iter().any(is_customer_insert))
+            .count()
+            == 1
+    {
+        return None;
+    }
+    if matches!(fault, Fault::RejectRefListPrecondition)
+        && actions.iter().any(|action| {
+            action[0] == "BulkAddOrUpdateRecord"
+                && action[2].as_object().is_some_and(|require| {
+                    require.values().any(|values| {
+                        values.as_array().is_some_and(|rows| {
+                            rows.iter().any(|value| {
+                                value.as_array().is_some_and(|items| {
+                                    items.first().and_then(Value::as_str) == Some("L")
+                                })
+                            })
+                        })
+                    })
+                })
+        })
+    {
+        return Some((
+            500,
+            json!({"error":"authored control: RefList equality predicate rejected"}),
+        ));
+    }
+    let partial = actions.len() > 1
+        && matches!(
+            fault,
+            Fault::PartialBundle | Fault::PartialBundleError | Fault::PartialBundleLost
+        );
+    for action in actions.iter().take(actions.len() - usize::from(partial)) {
+        if matches!(fault, Fault::ConcurrentBeforeReferenceWrite)
+            && action[0] == "BulkAddOrUpdateRecord"
+        {
+            state
+                .tables
+                .get_mut("Tasks")
+                .unwrap()
+                .1
+                .get_mut(&1)
+                .unwrap()
+                .insert("P1".into(), json!(1));
+            state.number += 1;
+        }
+        simulate_protocol_action(state, action);
+        if action[0] == "BulkAddRecord" && action[1] == "Tasks" {
+            if matches!(fault, Fault::OversizeNativePrecondition) {
+                state
+                    .tables
+                    .get_mut("Tasks")
+                    .unwrap()
+                    .1
+                    .get_mut(&1)
+                    .unwrap()
+                    .insert("manualSort".into(), json!("x".repeat(1024 * 1024)));
+            }
+            if matches!(fault, Fault::ConcurrentDuringRefListInsert) {
+                let id = action[2][0].as_i64().unwrap();
+                state
+                    .tables
+                    .get_mut("Tasks")
+                    .unwrap()
+                    .1
+                    .get_mut(&id)
+                    .unwrap()
+                    .insert("P1".into(), json!(["L", 2]));
+                state.number += 1;
+            }
+        }
+    }
+    state.number += 1;
+    if partial && matches!(fault, Fault::PartialBundleError) {
+        return Some((
+            500,
+            json!({"error":"authored failure with persisted partial bundle"}),
+        ));
+    }
+    if partial && matches!(fault, Fault::PartialBundleLost) {
+        return None;
+    }
+    if matches!(fault, Fault::UnexpectedBundleHead) {
+        state.number += 1;
+    }
+    if matches!(fault, Fault::UnrelatedBundleChange) {
+        state
+            .tables
+            .get_mut("Table1")
+            .unwrap()
+            .0
+            .get_mut("A")
+            .unwrap()["label"] = json!("Owner edit");
+    }
+    if customer_insert && matches!(fault, Fault::LoseRowWrite | Fault::ConcurrentAfterRowWrite) {
+        if matches!(fault, Fault::ConcurrentAfterRowWrite) {
+            state
+                .tables
+                .get_mut("Customers")
+                .unwrap()
+                .1
+                .get_mut(&1)
+                .unwrap()
+                .insert("P1".into(), json!("Owner edit"));
+            state.number += 1;
+        }
+        return None;
+    }
+    let mut receipt = json!({"actionNum":state.number,"actionHash":format!("hash{}",state.number),"retValues":[],"isModification":true});
+    if matches!(fault, Fault::MismatchedReceiptNumber) {
+        receipt["actionNum"] = json!(state.number + 1);
+    }
+    if matches!(fault, Fault::MismatchedReceiptHash) {
+        receipt["actionHash"] = json!("mismatched hash");
+    }
+    Some((200, receipt))
+}
+
 fn simulate_protocol_action(state: &mut State, action: &Value) {
     let table = action[1].as_str().unwrap();
     match action[0].as_str().unwrap() {
@@ -905,6 +987,7 @@ fn simulate_protocol_action(state: &mut State, action: &Value) {
             }
         }
         "AddTable" => {
+            *state.table_creates.entry(table.into()).or_default() += 1;
             let columns = action[2]
                 .as_array()
                 .unwrap()
@@ -926,6 +1009,12 @@ fn simulate_protocol_action(state: &mut State, action: &Value) {
         "BulkAddRecord" | "BulkUpdateRecord" => {
             let (columns, rows) = state.tables.get_mut(table).unwrap();
             for (index, id) in action[2].as_array().unwrap().iter().enumerate() {
+                if action[0] == "BulkAddRecord" {
+                    *state
+                        .row_writes
+                        .entry((table.into(), id.as_i64().unwrap()))
+                        .or_default() += 1;
+                }
                 let row = rows.entry(id.as_i64().unwrap()).or_default();
                 for (column, values) in action[3].as_object().unwrap() {
                     row.insert(column.clone(), values[index].clone());
@@ -968,10 +1057,13 @@ fn only_current_process_verified_states_can_skip_a_redundant_full_scan() {
     let plan = assessment(&fixture).plan;
     let server = Server::start(Fault::None, true);
     let connection = server.connection();
-    let count = journal::effects(&load_plan(&fixture.path.join("run"), &plan).unwrap())
+    let effect_count = journal::effects(&load_plan(&fixture.path.join("run"), &plan).unwrap())
         .unwrap()
         .len();
     migrate(&fixture, &plan, &connection).unwrap();
+    let count = server.state.lock().unwrap().bundle_calls;
+    assert_eq!(count, 2);
+    assert!(count < effect_count);
     let reads = server.state.lock().unwrap().table_inventory_reads;
     assert_eq!(reads, count + 3);
     migrate(&fixture, &plan, &connection).unwrap();
@@ -988,6 +1080,19 @@ fn lost_request_before_apply_restarts_without_full_reobserve() {
     let server = Server::start(Fault::LoseApplyBeforeEffect, true);
     let connection = server.connection();
     assert!(migrate(&fixture, &plan, &connection).is_err());
+    assert_eq!(
+        batch_progress(&fixture),
+        [(5, 0, false, None), (1, 0, false, None)]
+    );
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.number, 1);
+        assert_eq!(state.apply_bodies.len(), 1);
+        assert_eq!(state.apply_bodies[0].as_array().unwrap().len(), 5);
+        assert_eq!(state.tables.len(), 1);
+        assert!(state.row_writes.is_empty());
+        assert!(state.table_creates.is_empty());
+    }
     let reads_after_failure = server.state.lock().unwrap().table_inventory_reads;
     let candidate = migrate(&fixture, &plan, &connection).unwrap();
     let state = server.state.lock().unwrap();
@@ -997,12 +1102,19 @@ fn lost_request_before_apply_restarts_without_full_reobserve() {
     let customer_row_applies = state
         .apply_bodies
         .iter()
-        .filter(|body| body[0][0] == "BulkAddRecord" && body[0][1] == "Customers")
+        .flat_map(|body| body.as_array().unwrap())
+        .filter(|action| is_customer_insert(action))
         .count();
     assert_eq!(customer_row_applies, 2);
     // Stored before_state + unchanged head means restart skips the full observe
-    // for the interrupted effect and only does head checks / post-apply observes.
-    assert_eq!(state.table_inventory_reads, reads_after_failure + 3);
+    // for the interrupted bundle and only does head checks / post-apply observes.
+    assert_eq!(state.table_inventory_reads, reads_after_failure + 2);
+    assert_eq!(state.bundle_calls, 3);
+    assert_eq!(state.apply_bodies[0], state.apply_bodies[1]);
+    assert_eq!(state.apply_bodies[2].as_array().unwrap().len(), 1);
+    assert_eq!(state.number, 3);
+    assert!(state.row_writes.values().all(|count| *count == 1));
+    assert!(state.table_creates.values().all(|count| *count == 1));
 }
 
 #[test]
@@ -1018,7 +1130,8 @@ fn history_change_between_effects_invalidates_current_process_state_reuse() {
         assert!(error.contains("changed outside migration"), "{error}");
     }
     let state = server.state.lock().unwrap();
-    assert_eq!(state.apply_calls, 4);
+    assert_eq!(state.apply_calls, 5);
+    assert_eq!(state.bundle_calls, 1);
     assert_eq!(
         state.tables["Customers"].1[&1]["P1"],
         "Owner edit between effects"
@@ -1032,6 +1145,17 @@ fn lost_row_response_reconciles_without_duplicate_writes_after_restart() {
     let server = Server::start(Fault::LoseRowWrite, true);
     let connection = server.connection();
     assert!(migrate(&fixture, &plan, &connection).is_err());
+    assert_eq!(
+        batch_progress(&fixture),
+        [(5, 0, false, None), (1, 0, false, None)]
+    );
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.bundle_calls, 1);
+        assert_eq!(state.apply_bodies[0].as_array().unwrap().len(), 5);
+        assert_eq!(state.number, 2);
+        assert_eq!(state.tables["Tasks"].1.len(), 1);
+    }
     let candidate = migrate(&fixture, &plan, &connection).unwrap();
     assert_eq!(candidate.candidate.tables[0].rows.len(), 2);
     let repeated = migrate(&fixture, &plan, &connection).unwrap();
@@ -1039,6 +1163,12 @@ fn lost_row_response_reconciles_without_duplicate_writes_after_restart() {
     let state = server.state.lock().unwrap();
     assert_eq!(state.create_calls, 1);
     assert_eq!(state.apply_calls, 6);
+    assert_eq!(state.bundle_calls, 2);
+    assert_eq!(state.apply_bodies[1].as_array().unwrap().len(), 1);
+    assert_eq!(state.apply_bodies[1][0][0], "BulkAddOrUpdateRecord");
+    assert_eq!(state.number, 3);
+    assert!(state.row_writes.values().all(|count| *count == 1));
+    assert!(state.table_creates.values().all(|count| *count == 1));
     assert_eq!(state.tables["Customers"].1.len(), 2);
 }
 
@@ -1066,7 +1196,8 @@ fn concurrent_edits_after_ambiguous_write_are_preserved_and_block_resume() {
     assert!(migrate(&fixture, &plan, &connection).is_err());
     assert!(migrate(&fixture, &plan, &connection).is_err());
     let state = server.state.lock().unwrap();
-    assert_eq!(state.apply_calls, 4);
+    assert_eq!(state.apply_calls, 5);
+    assert_eq!(state.bundle_calls, 1);
     assert_eq!(state.tables["Customers"].1[&1]["P1"], "Owner edit");
 }
 
@@ -1147,23 +1278,27 @@ fn destination_requests_respect_row_and_serialized_envelope_caps_with_restart() 
         let inserts: Vec<_> = state
             .apply_bodies
             .iter()
-            .filter(|body| body[0][0] == "BulkAddRecord" && body[0][1] == "Customers")
+            .flat_map(|body| body.as_array().unwrap())
+            .filter(|action| is_customer_insert(action))
             .collect();
         assert_eq!(inserts.len(), expected_batches);
         let mut ids = BTreeSet::new();
         for body in &state.apply_bodies {
             assert!(serde_json::to_vec(body).unwrap().len() <= 1024 * 1024);
-            if body[0][0] == "BulkAddRecord" {
-                assert!(body[0][2].as_array().unwrap().len() <= 10_000);
+            for action in body.as_array().unwrap() {
+                if action[0] == "BulkAddRecord" {
+                    assert!(action[2].as_array().unwrap().len() <= 10_000);
+                }
             }
         }
-        for body in inserts {
-            for id in body[0][2].as_array().unwrap() {
+        for action in inserts {
+            for id in action[2].as_array().unwrap() {
                 assert!(ids.insert(id.as_i64().unwrap()), "record was written twice");
             }
         }
         assert_eq!(ids.len(), count);
         assert_eq!(state.tables["Customers"].1.len(), count);
+        assert!(state.row_writes.values().all(|count| *count == 1));
         assert!(
             state.tables["Customers"]
                 .1
@@ -1402,7 +1537,7 @@ fn reflist_migration_never_matches_on_ref_list_and_writes_after_target_rows() {
     ]);
     let error = rejected_server
         .connection()
-        .apply("doc1", &old_request)
+        .apply("doc1", &json!([old_request]))
         .unwrap_err()
         .to_string();
     assert!(error.contains("HTTP 500"), "{error}");
@@ -1415,7 +1550,7 @@ fn reflist_migration_never_matches_on_ref_list_and_writes_after_target_rows() {
     let actions: Vec<_> = state
         .apply_bodies
         .iter()
-        .map(|body| body[0].clone())
+        .flat_map(|body| body.as_array().unwrap())
         .collect();
     let people_rows = actions
         .iter()
@@ -1471,4 +1606,405 @@ fn reflist_plan_rejects_profile_or_compiler_changes_and_preserves_legacy_json() 
     assert!(serialized.get("behavior_profile").is_none());
     let round_trip: Plan = serde_json::from_value(serialized.clone()).unwrap();
     assert_eq!(serde_json::to_value(round_trip).unwrap(), serialized);
+}
+
+fn ordered_bundle_example() -> (Value, Vec<journal::Effect>) {
+    let name = Column {
+        id: "Name".into(),
+        label: "Name".into(),
+        kind: ColumnKind::Text,
+    };
+    let request = json!([
+        ["AddTable", "People", [name.grist_definition()]],
+        ["BulkAddRecord", "People", [1], {"Name":["Acme"]}]
+    ]);
+    let effects = vec![
+        journal::Effect::CreateTable {
+            table: "People".into(),
+            columns: vec![name.clone()],
+        },
+        journal::Effect::InsertRows {
+            table: "People".into(),
+            columns: vec![name],
+            rows: vec![DesiredRow {
+                id: 1,
+                fields: BTreeMap::from([("Name".into(), json!("Acme"))]),
+                references: BTreeMap::new(),
+            }],
+            include_references: false,
+        },
+    ];
+    (request, effects)
+}
+
+#[test]
+fn ordered_apply_array_has_one_receipt_and_one_history_transition() {
+    let server = Server::start(Fault::None, true);
+    let connection = server.connection();
+    let (request, effects) = ordered_bundle_example();
+    let before = connection.observe("doc1").unwrap();
+    let receipt = connection.apply("doc1", &request).unwrap();
+    let after = connection.observe("doc1").unwrap();
+    journal::verify_batch_transition(&before, &after, &effects, Some(&receipt)).unwrap();
+    assert_eq!(after.head.number, before.head.number + 1);
+    assert_eq!(receipt["actionNum"], after.head.number);
+    assert_eq!(receipt["actionHash"], after.head.hash);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.bundle_calls, 1);
+    assert_eq!(state.apply_calls, 2);
+    assert_eq!(state.tables["People"].1[&1]["Name"], "Acme");
+}
+
+#[test]
+fn partial_apply_bundle_fails_aggregate_verification() {
+    let server = Server::start(Fault::PartialBundle, true);
+    let connection = server.connection();
+    let (request, effects) = ordered_bundle_example();
+    let before = connection.observe("doc1").unwrap();
+    let receipt = connection.apply("doc1", &request).unwrap();
+    let after = connection.observe("doc1").unwrap();
+    assert!(journal::verify_batch_transition(&before, &after, &effects, Some(&receipt)).is_err());
+    assert_eq!(after.head.number, before.head.number + 1);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.bundle_calls, 1);
+    assert!(state.tables["People"].1.is_empty());
+}
+
+fn batch_progress(fixture: &Fixture) -> Vec<(usize, usize, bool, Option<Value>)> {
+    let db = rusqlite::Connection::open(fixture.path.join("run/run.sqlite")).unwrap();
+    let mut statement = db.prepare(
+        "SELECT (SELECT count(*) FROM batch_members WHERE batch_seq=b.seq), (SELECT count(*) FROM effects e JOIN batch_members m ON e.seq=m.effect_seq WHERE m.batch_seq=b.seq AND e.completed=1), b.completed,b.receipt FROM batches b ORDER BY b.seq"
+    ).unwrap();
+    statement
+        .query_map([], |row| {
+            let receipt: Option<String> = row.get(3)?;
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                receipt.map(|value| serde_json::from_str(&value).unwrap()),
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn execute_sends_ordered_batches_with_durable_intent_and_one_receipt_each() {
+    let fixture = fixture();
+    let plan = assessment(&fixture).plan;
+    let server = Server::start(Fault::None, true);
+    server.state.lock().unwrap().journal_at_apply = Some(fixture.path.join("run/run.sqlite"));
+    migrate(&fixture, &plan, &server.connection()).unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.bundle_calls, 2);
+    assert_eq!(state.apply_bodies.len(), 2);
+    let operations: Vec<_> = state.apply_bodies[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| (action[0].as_str().unwrap(), action[1].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            ("AddTable", "Customers"),
+            ("AddTable", "Tasks"),
+            ("AddColumn", "Tasks"),
+            ("BulkAddRecord", "Customers"),
+            ("BulkAddRecord", "Tasks"),
+        ]
+    );
+    assert_eq!(state.apply_bodies[1].as_array().unwrap().len(), 1);
+    assert_eq!(state.apply_bodies[1][0][0], "BulkAddOrUpdateRecord");
+    assert_eq!(state.number, 3);
+    assert_eq!(state.tables["Tasks"].1[&1]["P1"], 2);
+    let progress = batch_progress(&fixture);
+    assert_eq!(progress.len(), 2);
+    for (progress, expected_members) in progress.iter().zip([5, 1]) {
+        assert_eq!(
+            (progress.0, progress.1, progress.2),
+            (expected_members, expected_members, true)
+        );
+    }
+    let db = rusqlite::Connection::open(fixture.path.join("run/run.sqlite")).unwrap();
+    let mut statement = db
+        .prepare("SELECT request_digest,before_state,after_state,receipt FROM batches ORDER BY seq")
+        .unwrap();
+    let records = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .unwrap();
+    for (index, record) in records.enumerate() {
+        let (digest, before, after, receipt) = record.unwrap();
+        assert_eq!(
+            digest,
+            Digest::of(&serde_json::to_vec(&state.apply_bodies[index]).unwrap()).as_str()
+        );
+        let before: grist::RemoteState = serde_json::from_str(&before).unwrap();
+        let after: grist::RemoteState = serde_json::from_str(&after).unwrap();
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(before.head.number, index as u64 + 1);
+        assert_eq!(after.head.number, before.head.number + 1);
+        assert_ne!(after.head.hash, before.head.hash);
+        assert_eq!(receipt["actionNum"], after.head.number);
+        assert_eq!(receipt["actionHash"], after.head.hash);
+    }
+}
+
+#[test]
+fn partial_bundles_stop_without_retry_or_partial_local_completion() {
+    for fault in [
+        Fault::PartialBundle,
+        Fault::PartialBundleError,
+        Fault::PartialBundleLost,
+    ] {
+        let fixture = fixture();
+        let plan = assessment(&fixture).plan;
+        let server = Server::start(fault, true);
+        let connection = server.connection();
+        assert!(migrate(&fixture, &plan, &connection).is_err());
+        let applied = server.state.lock().unwrap().bundle_calls;
+        for _ in 0..2 {
+            assert!(migrate(&fixture, &plan, &connection).is_err());
+        }
+        let state = server.state.lock().unwrap();
+        assert_eq!(applied, 1);
+        assert_eq!(state.bundle_calls, applied);
+        assert_eq!(state.apply_bodies.len(), 1);
+        assert_eq!(state.apply_bodies[0].as_array().unwrap().len(), 5);
+        assert_eq!(state.apply_bodies[0][4][0], "BulkAddRecord");
+        assert_eq!(state.apply_bodies[0][4][1], "Tasks");
+        assert_eq!(state.create_calls, 1);
+        assert_eq!(state.number, 2);
+        assert_eq!(state.tables["Customers"].1.len(), 2);
+        assert!(state.tables["Tasks"].1.is_empty());
+        assert!(state.row_writes.values().all(|count| *count == 1));
+        assert!(state.table_creates.values().all(|count| *count == 1));
+        assert!(
+            batch_progress(&fixture)
+                .iter()
+                .all(|(_, members_complete, complete, _)| *members_complete == 0 && !complete)
+        );
+    }
+}
+
+#[test]
+fn received_receipt_mismatches_remain_blocked_after_restart() {
+    for fault in [Fault::MismatchedReceiptNumber, Fault::MismatchedReceiptHash] {
+        let fixture = fixture();
+        let plan = assessment(&fixture).plan;
+        let server = Server::start(fault, true);
+        let connection = server.connection();
+        for _ in 0..3 {
+            assert!(migrate(&fixture, &plan, &connection).is_err());
+        }
+        let progress = batch_progress(&fixture);
+        assert_eq!(progress[0].0, 5);
+        assert_eq!(progress[0].1, 0);
+        assert!(!progress[0].2);
+        assert!(progress[0].3.is_some());
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.bundle_calls, 1);
+        assert_eq!(state.create_calls, 1);
+        assert_eq!(state.tables["Customers"].1.len(), 2);
+        assert_eq!(state.tables["Tasks"].1.len(), 1);
+        assert_eq!(state.tables["Tasks"].1[&1]["P1"], 0);
+    }
+}
+
+#[test]
+fn unexpected_bundle_history_or_unrelated_fields_block_all_later_writes() {
+    for fault in [Fault::UnexpectedBundleHead, Fault::UnrelatedBundleChange] {
+        let fixture = fixture();
+        let plan = assessment(&fixture).plan;
+        let server = Server::start(fault, true);
+        let connection = server.connection();
+        for _ in 0..3 {
+            assert!(migrate(&fixture, &plan, &connection).is_err());
+        }
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.bundle_calls, 1);
+        assert_eq!(state.create_calls, 1);
+        assert_eq!(state.tables["Tasks"].1[&1]["P1"], 0);
+        if matches!(fault, Fault::UnrelatedBundleChange) {
+            assert_eq!(state.tables["Table1"].0["A"]["label"], "Owner edit");
+        } else {
+            assert_eq!(state.number, 3);
+        }
+        assert!(
+            batch_progress(&fixture)
+                .iter()
+                .all(|(_, members_complete, complete, _)| *members_complete == 0 && !complete)
+        );
+    }
+}
+
+#[test]
+fn lost_post_bundle_observation_uses_the_durable_receipt_after_restart() {
+    let fixture = fixture();
+    let plan = assessment(&fixture).plan;
+    let server = Server::start(Fault::LoseObservationAfterBundle, true);
+    let connection = server.connection();
+    assert!(migrate(&fixture, &plan, &connection).is_err());
+    let progress = batch_progress(&fixture);
+    assert_eq!((progress[0].0, progress[0].1, progress[0].2), (5, 0, false));
+    assert_eq!(progress[0].3.as_ref().unwrap()["actionNum"], 2);
+    let candidate = migrate(&fixture, &plan, &connection).unwrap();
+    assert_eq!(candidate.candidate.tables[0].rows.len(), 2);
+    let progress = batch_progress(&fixture);
+    assert!(progress.iter().all(
+        |(members, completed, complete, receipt)| members == completed
+            && *complete
+            && receipt.is_some()
+    ));
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.bundle_calls, 2);
+    assert_eq!(state.apply_calls, 6);
+    assert!(state.row_writes.values().all(|count| *count == 1));
+    assert!(state.table_creates.values().all(|count| *count == 1));
+}
+
+#[test]
+fn lost_full_reflist_bundle_completes_all_members_without_duplicate_rows() {
+    let fixture = reflist_fixture();
+    let plan = assessment(&fixture).plan;
+    let server = Server::start(Fault::LoseRowWrite, true);
+    let connection = server.connection();
+    assert!(migrate(&fixture, &plan, &connection).is_err());
+    assert_eq!(batch_progress(&fixture), [(5, 0, false, None)]);
+    migrate(&fixture, &plan, &connection).unwrap();
+    assert_eq!(batch_progress(&fixture), [(5, 5, true, None)]);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.bundle_calls, 1);
+    assert_eq!(state.create_calls, 1);
+    assert_eq!(state.number, 2);
+    assert_eq!(state.tables["Tasks"].1[&3]["P1"], json!(["L", 1, 2]));
+    assert!(state.row_writes.values().all(|count| *count == 1));
+    assert!(state.table_creates.values().all(|count| *count == 1));
+}
+
+#[test]
+fn local_completion_failure_recovers_all_bundle_members_without_another_apply() {
+    let fixture = fixture();
+    let plan = assessment(&fixture).plan;
+    let server = Server::start(Fault::None, true);
+    let connection = server.connection();
+    {
+        let mut journal = journal::Journal::open(&fixture.path.join("run")).unwrap();
+        let effects =
+            journal::effects(&load_plan(&fixture.path.join("run"), &plan).unwrap()).unwrap();
+        journal
+            .prepare(&plan, connection.base_url(), 1, 7, &effects)
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(fixture.path.join("run/run.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_member BEFORE UPDATE OF completed ON effects WHEN NEW.seq=3 AND NEW.completed=1 BEGIN SELECT RAISE(ABORT,'authored interruption'); END;").unwrap();
+    assert!(migrate(&fixture, &plan, &connection).is_err());
+    let progress = batch_progress(&fixture);
+    assert_eq!((progress[0].0, progress[0].1, progress[0].2), (5, 0, false));
+    assert!(progress[0].3.is_some());
+    assert_eq!(server.state.lock().unwrap().bundle_calls, 1);
+    db.execute_batch("DROP TRIGGER fail_member;").unwrap();
+    migrate(&fixture, &plan, &connection).unwrap();
+    let progress = batch_progress(&fixture);
+    assert!(
+        progress
+            .iter()
+            .all(|(members, complete, batch_complete, _)| members == complete && *batch_complete)
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.bundle_calls, 2);
+    assert!(state.row_writes.values().all(|count| *count == 1));
+    assert!(state.table_creates.values().all(|count| *count == 1));
+}
+
+#[test]
+fn legacy_effect_journal_keeps_its_original_recovery_units() {
+    let fixture = fixture();
+    let plan = assessment(&fixture).plan;
+    let server = Server::start(Fault::None, true);
+    let connection = server.connection();
+    let effects = journal::effects(&load_plan(&fixture.path.join("run"), &plan).unwrap()).unwrap();
+    {
+        let mut journal = journal::Journal::open(&fixture.path.join("run")).unwrap();
+        journal
+            .prepare(&plan, connection.base_url(), 1, 7, &effects)
+            .unwrap();
+        let run_id = journal.run_id().unwrap();
+        create::obtain_document(
+            &mut journal,
+            &ObjectStore::new(fixture.path.join("run")),
+            &connection,
+            1,
+            7,
+            &run_id,
+            &plan,
+        )
+        .unwrap();
+    }
+    let before = connection.observe("doc1").unwrap();
+    let first: Value = serde_json::from_str(&serde_json::to_string(&effects[0]).unwrap()).unwrap();
+    let column_definitions: Vec<_> = load_plan(&fixture.path.join("run"), &plan).unwrap().tables[0]
+        .columns
+        .iter()
+        .filter(|column| column.kind.reference_default().is_none())
+        .map(Column::grist_definition)
+        .collect();
+    let receipt = connection
+        .apply(
+            "doc1",
+            &json!([["AddTable", first["table"], column_definitions]]),
+        )
+        .unwrap();
+    let after = connection.observe("doc1").unwrap();
+    let db = rusqlite::Connection::open(fixture.path.join("run/run.sqlite")).unwrap();
+    // Reproduce a journal written before batches existed, with the first effect
+    // complete and the next effect interrupted before its request.
+    db.execute_batch("DELETE FROM batch_members; DELETE FROM batches; DELETE FROM metadata WHERE key='batch_single_effects_v1';").unwrap();
+    db.execute(
+        "UPDATE effects SET before_state=?,after_state=?,receipt=?,completed=1 WHERE seq=0",
+        rusqlite::params![
+            serde_json::to_string(&before).unwrap(),
+            serde_json::to_string(&after).unwrap(),
+            serde_json::to_string(&receipt).unwrap()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE effects SET before_state=? WHERE seq=1",
+        [serde_json::to_string(&after).unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE metadata SET value=? WHERE key='expected_destination_state'",
+        [serde_json::to_string(&after).unwrap()],
+    )
+    .unwrap();
+    migrate(&fixture, &plan, &connection).unwrap();
+    migrate(&fixture, &plan, &connection).unwrap();
+    assert!(
+        batch_progress(&fixture)
+            .iter()
+            .all(|(members, completed, complete, _)| *members == 1 && *completed == 1 && *complete)
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.create_calls, 1);
+    assert_eq!(state.bundle_calls, effects.len());
+    assert!(
+        state
+            .apply_bodies
+            .iter()
+            .all(|body| body.as_array().unwrap().len() == 1)
+    );
+    assert_eq!(state.tables["Tasks"].1[&1]["P1"], 2);
+    assert!(state.row_writes.values().all(|count| *count == 1));
+    assert!(state.table_creates.values().all(|count| *count == 1));
 }

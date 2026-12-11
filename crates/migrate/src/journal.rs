@@ -310,9 +310,91 @@ impl Effect {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Batch {
+    id: Digest,
+    start: usize,
+    end: usize,
+}
+
+impl Batch {
+    fn new(expected: &[Effect], start: usize, end: usize) -> Result<Self> {
+        ensure!(
+            start < end && end <= expected.len(),
+            "invalid batch membership"
+        );
+        Ok(Self {
+            id: Digest::of(&serde_json::to_vec(&(
+                1,
+                start,
+                end,
+                &expected[start..end],
+            ))?),
+            start,
+            end,
+        })
+    }
+
+    fn actions(&self, expected: &[Effect], before: &RemoteState) -> Result<Value> {
+        let actions = expected[self.start..self.end]
+            .iter()
+            .map(|effect| effect.action(before))
+            .collect::<Result<Vec<_>>>()?;
+        let request = Value::Array(actions);
+        ensure!(
+            serde_json::to_vec(&request)?.len() <= MAX_JSON_REQUEST_BYTES,
+            "destination action batch exceeds the 1 MiB request bound"
+        );
+        Ok(request)
+    }
+}
+
+// Conditional patches need the actual fields (including native formula and
+// manualSort values), so they always begin and end an observation boundary.
+fn batches(expected: &[Effect]) -> Result<Vec<Batch>> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut bytes = 2;
+    for (index, effect) in expected.iter().enumerate() {
+        if matches!(effect, Effect::PatchReferences { .. }) {
+            if start < index {
+                result.push(Batch::new(expected, start, index)?);
+            }
+            result.push(Batch::new(expected, index, index + 1)?);
+            start = index + 1;
+            bytes = 2;
+            continue;
+        }
+        let action_bytes = serde_json::to_vec(&effect.action(&empty_state())?)?.len();
+        ensure!(
+            action_bytes + 2 <= MAX_JSON_REQUEST_BYTES,
+            "destination action exceeds the 1 MiB request bound"
+        );
+        let separator = usize::from(start < index);
+        if bytes + separator + action_bytes > MAX_JSON_REQUEST_BYTES {
+            result.push(Batch::new(expected, start, index)?);
+            start = index;
+            bytes = 2;
+        }
+        bytes += usize::from(start < index) + action_bytes;
+    }
+    if start < expected.len() {
+        result.push(Batch::new(expected, start, expected.len())?);
+    }
+    Ok(result)
+}
+
 pub(crate) struct Journal {
     _lock: File,
     db: Connection,
+}
+
+struct BatchRecord {
+    complete: bool,
+    before: Option<String>,
+    after: Option<String>,
+    receipt: Option<String>,
+    request_digest: Option<String>,
 }
 
 fn private_options() -> OpenOptions {
@@ -356,7 +438,12 @@ impl Journal {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS effects (seq INTEGER PRIMARY KEY, body TEXT NOT NULL,
-                before_state TEXT, after_state TEXT, receipt TEXT, completed INTEGER NOT NULL DEFAULT 0);")?;
+                before_state TEXT, after_state TEXT, receipt TEXT, completed INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS batches (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+                body TEXT NOT NULL, request_digest TEXT, before_state TEXT, after_state TEXT,
+                receipt TEXT, completed INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS batch_members (effect_seq INTEGER PRIMARY KEY REFERENCES effects(seq),
+                batch_seq INTEGER NOT NULL REFERENCES batches(seq));")?;
         File::open(path)?.sync_all()?;
         Ok(Self { _lock: lock, db })
     }
@@ -451,6 +538,161 @@ impl Journal {
             "journal contains effects outside immutable plan"
         );
         transaction.commit()?;
+        self.prepare_batches(expected)?;
+        Ok(())
+    }
+
+    fn prepare_batches(&mut self, expected: &[Effect]) -> Result<Vec<Batch>> {
+        // An existing effect journal has already committed its recovery units.
+        // Import those units as singleton batches instead of regrouping writes.
+        let single = if let Some(single) = self.get::<bool>("batch_single_effects_v1")? {
+            single
+        } else {
+            self.db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM batches) AND EXISTS(SELECT 1 FROM effects WHERE before_state IS NOT NULL OR completed=1)",
+                [], |row| row.get(0),
+            )?
+        };
+        let batches = if single {
+            (0..expected.len())
+                .map(|index| Batch::new(expected, index, index + 1))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            batches(expected)?
+        };
+        let transaction = self.db.transaction()?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO metadata(key,value) VALUES('batch_single_effects_v1',?)",
+            [serde_json::to_string(&single)?],
+        )?;
+        for (index, batch) in batches.iter().enumerate() {
+            let body = serde_json::to_string(batch)?;
+            let previous: Option<(String, String)> = transaction
+                .query_row("SELECT id,body FROM batches WHERE seq=?", [index], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            if let Some((id, previous)) = previous {
+                ensure!(
+                    id == batch.id.as_str() && previous == body,
+                    "journal batch differs from immutable plan"
+                );
+            } else {
+                transaction.execute(
+                    "INSERT INTO batches(seq,id,body) VALUES(?,?,?)",
+                    params![index, batch.id.as_str(), body],
+                )?;
+                if single {
+                    let record = transaction.query_row(
+                        "SELECT completed,before_state,after_state,receipt FROM effects WHERE seq=?",
+                        [batch.start], |row| Ok(BatchRecord {
+                            complete: row.get(0)?, before: row.get(1)?, after: row.get(2)?,
+                            receipt: row.get(3)?, request_digest: None,
+                        }),
+                    )?;
+                    let digest = record
+                        .before
+                        .as_ref()
+                        .map(|before| -> Result<_> {
+                            let request =
+                                batch.actions(expected, &serde_json::from_str(before)?)?;
+                            Ok(Digest::of(&serde_json::to_vec(&request)?).to_string())
+                        })
+                        .transpose()?;
+                    transaction.execute(
+                        "UPDATE batches SET before_state=?,after_state=?,receipt=?,completed=?,request_digest=? WHERE seq=?",
+                        params![record.before, record.after, record.receipt, record.complete, digest, index],
+                    )?;
+                }
+            }
+            for member in batch.start..batch.end {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO batch_members(effect_seq,batch_seq) VALUES(?,?)",
+                    params![member, index],
+                )?;
+                let stored: usize = transaction.query_row(
+                    "SELECT batch_seq FROM batch_members WHERE effect_seq=?",
+                    [member],
+                    |row| row.get(0),
+                )?;
+                ensure!(stored == index, "journal batch membership changed");
+            }
+        }
+        let count: usize =
+            transaction.query_row("SELECT count(*) FROM batches", [], |row| row.get(0))?;
+        let members: usize =
+            transaction.query_row("SELECT count(*) FROM batch_members", [], |row| row.get(0))?;
+        ensure!(
+            count == batches.len() && members == expected.len(),
+            "journal contains batches outside immutable plan"
+        );
+        transaction.commit()?;
+        Ok(batches)
+    }
+
+    fn begin_batch(
+        &mut self,
+        index: usize,
+        batch: &Batch,
+        expected: &[Effect],
+        before: &RemoteState,
+    ) -> Result<Value> {
+        let request = batch.actions(expected, before)?;
+        let digest = Digest::of(&serde_json::to_vec(&request)?);
+        let transaction = self.db.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE batches SET request_digest=?,before_state=? WHERE seq=? AND id=? AND body=? AND completed=0 AND before_state IS NULL AND request_digest IS NULL",
+            params![digest.as_str(), serde_json::to_string(before)?, index, batch.id.as_str(), serde_json::to_string(batch)?],
+        )?;
+        ensure!(
+            changed == 1,
+            "batch intent already exists or batch is absent"
+        );
+        let changed = transaction.execute(
+            "UPDATE effects SET before_state=? WHERE seq IN (SELECT effect_seq FROM batch_members WHERE batch_seq=?) AND completed=0 AND before_state IS NULL",
+            params![serde_json::to_string(before)?, index],
+        )?;
+        ensure!(
+            changed == batch.end - batch.start,
+            "batch member intent conflict"
+        );
+        transaction.commit()?;
+        Ok(request)
+    }
+
+    fn record_receipt(&self, index: usize, batch: &Batch, receipt: &Value) -> Result<()> {
+        ensure!(self.db.execute(
+            "UPDATE batches SET receipt=? WHERE seq=? AND id=? AND completed=0 AND before_state IS NOT NULL AND request_digest IS NOT NULL AND receipt IS NULL",
+            params![serde_json::to_string(receipt)?, index, batch.id.as_str()],
+        )? == 1, "write receipt has no pending batch intent");
+        Ok(())
+    }
+
+    fn complete_batch(
+        &mut self,
+        index: usize,
+        batch: &Batch,
+        after: &RemoteState,
+        receipt: Option<&Value>,
+    ) -> Result<()> {
+        let transaction = self.db.transaction()?;
+        let state = serde_json::to_string(after)?;
+        let receipt = receipt.map(serde_json::to_string).transpose()?;
+        let changed = transaction.execute(
+            "UPDATE batches SET completed=1,after_state=?,receipt=? WHERE seq=? AND id=? AND before_state IS NOT NULL AND request_digest IS NOT NULL AND completed=0",
+            params![state, receipt, index, batch.id.as_str()],
+        )?;
+        ensure!(changed == 1, "batch has no pending durable intent");
+        let changed = transaction.execute(
+            "UPDATE effects SET completed=1,after_state=?,receipt=? WHERE seq IN (SELECT effect_seq FROM batch_members WHERE batch_seq=?) AND completed=0",
+            params![state, receipt, index],
+        )?;
+        ensure!(
+            changed == batch.end - batch.start,
+            "batch members are partially complete"
+        );
+        transaction.execute("INSERT INTO metadata(key,value) VALUES('expected_destination_state',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [state])?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -463,26 +705,69 @@ impl Journal {
     ) -> Result<()> {
         let mut previous: Option<RemoteState> = self.get("expected_destination_state")?;
         let mut verified_in_process = false;
-        for (index, effect) in expected.iter().enumerate() {
-            let (complete, before, after): (bool, Option<String>, Option<String>) =
-                self.db.query_row(
-                    "SELECT completed,before_state,after_state FROM effects WHERE seq=?",
-                    [index],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-            if complete {
+        for (index, batch) in self.prepare_batches(expected)?.iter().enumerate() {
+            let record = self.db.query_row(
+                "SELECT completed,before_state,after_state,receipt,request_digest FROM batches WHERE seq=?",
+                [index], |row| Ok(BatchRecord {
+                    complete: row.get(0)?, before: row.get(1)?, after: row.get(2)?,
+                    receipt: row.get(3)?, request_digest: row.get(4)?,
+                }),
+            )?;
+            ensure!(
+                record.before.is_some() == record.request_digest.is_some(),
+                "batch request intent is incomplete"
+            );
+            let members: usize = self.db.query_row(
+                "SELECT count(*) FROM effects WHERE seq IN (SELECT effect_seq FROM batch_members WHERE batch_seq=?) AND completed=? AND before_state IS ? AND after_state IS ? AND (completed=0 OR receipt IS ?)",
+                params![index, record.complete, record.before, record.after, record.receipt], |row| row.get(0),
+            )?;
+            ensure!(
+                members == batch.end - batch.start,
+                "batch members are partially complete or differ from intent"
+            );
+            if record.complete {
+                ensure!(
+                    record.before.is_some(),
+                    "completed batch has no durable intent"
+                );
                 verified_in_process = false;
                 previous = Some(serde_json::from_str(
-                    &after.context("completed journal effect has no observed state")?,
+                    &record
+                        .after
+                        .context("completed journal batch has no observed state")?,
                 )?);
                 continue;
             }
             connection.private_document(document, owner)?;
-            let stored_before = before
+            let receipt = record
+                .receipt
+                .as_ref()
+                .map(|value| serde_json::from_str::<Value>(value))
+                .transpose()?;
+            let stored_before = record
+                .before
                 .as_ref()
                 .map(|value| serde_json::from_str::<RemoteState>(value))
                 .transpose()?;
-            let current = if before.is_none() && verified_in_process {
+            let stored_request = if let Some(stored) = &stored_before {
+                let request = batch.actions(expected, stored)?;
+                ensure!(
+                    record.request_digest.as_deref()
+                        == Some(Digest::of(&serde_json::to_vec(&request)?).as_str()),
+                    "batch request differs from durable intent"
+                );
+                if let Some(previous) = &previous {
+                    ensure!(
+                        previous == stored,
+                        "batch before state breaks journal continuity"
+                    );
+                }
+                Some(request)
+            } else {
+                ensure!(receipt.is_none(), "batch receipt has no durable intent");
+                None
+            };
+            let current = if stored_before.is_none() && verified_in_process {
                 let verified = previous
                     .as_ref()
                     .context("verified destination state is missing")?;
@@ -492,11 +777,9 @@ impl Journal {
                 );
                 verified.clone()
             } else if let Some(stored) = &stored_before {
-                // A matching head means no action was applied since this effect's
-                // before state was observed. Reuse the stored state instead of a
-                // full observe. If the head differs, do a full observe so the
-                // reconciliation path can compare complete states.
-                if connection.head(document)? == stored.head {
+                // A matching head preserves the existing no-action recovery path.
+                // Any history advance or received receipt requires a full scan.
+                if connection.head(document)? == stored.head && receipt.is_none() {
                     stored.clone()
                 } else {
                     connection.observe(document)?
@@ -504,16 +787,20 @@ impl Journal {
             } else {
                 connection.observe(document)?
             };
-            let before: RemoteState = if let Some(stored) = stored_before {
-                if current != stored {
-                    verify_transition(&stored, &current, effect)
-                        .context("ambiguous write does not reconcile; candidate is stale")?;
-                    self.complete(index, &current, None)?;
+            let (before, request) = if let Some(stored) = stored_before {
+                if reconcile_batch(
+                    &stored,
+                    &current,
+                    &expected[batch.start..batch.end],
+                    receipt.as_ref(),
+                )? == Reconciliation::Applied
+                {
+                    self.complete_batch(index, batch, &current, receipt.as_ref())?;
                     previous = Some(current);
                     verified_in_process = true;
                     continue;
                 }
-                stored
+                (stored, stored_request.context("batch request is missing")?)
             } else {
                 if let Some(previous) = &previous {
                     ensure!(
@@ -521,32 +808,29 @@ impl Journal {
                         "candidate changed outside migration; preserve edits and replan"
                     );
                 }
-                self.db.execute(
-                    "UPDATE effects SET before_state=? WHERE seq=?",
-                    params![serde_json::to_string(&current)?, index],
-                )?;
-                current
+                let request = self.begin_batch(index, batch, expected, &current)?;
+                (current, request)
             };
-            let receipt = connection.apply(document, &effect.action(&before)?)?;
+            let receipt = connection.apply(document, &request)?;
+            // Persist a received receipt before observation. A restart must not
+            // reclassify a known mismatched receipt as an unreceived response.
+            self.record_receipt(index, batch, &receipt)?;
             let after = connection.observe(document)?;
-            verify_transition(&before, &after, effect)
-                .context("destination changed outside the intended effect; candidate is stale")?;
-            ensure!(
-                receipt.get("actionNum").and_then(Value::as_u64) == Some(after.head.number),
-                "write receipt does not bind observed action number"
-            );
-            ensure!(
-                receipt.get("actionHash").and_then(Value::as_str) == Some(after.head.hash.as_str()),
-                "write receipt does not bind observed action hash"
-            );
-            self.complete(index, &after, Some(&receipt))?;
+            verify_batch_transition(
+                &before,
+                &after,
+                &expected[batch.start..batch.end],
+                Some(&receipt),
+            )
+            .context("destination changed outside the intended batch; candidate is stale")?;
+            self.complete_batch(index, batch, &after, Some(&receipt))?;
             previous = Some(after);
             verified_in_process = true;
         }
         if let Some(expected) = previous {
             connection.private_document(document, owner)?;
             if verified_in_process {
-                // The last effect was observed and verified in this process.
+                // The last batch was observed and verified in this process.
                 // A matching head proves no further action was applied.
                 ensure!(
                     connection.head(document)? == expected.head,
@@ -561,27 +845,6 @@ impl Journal {
         }
         Ok(())
     }
-
-    fn complete(
-        &mut self,
-        index: usize,
-        after: &RemoteState,
-        receipt: Option<&Value>,
-    ) -> Result<()> {
-        let transaction = self.db.transaction()?;
-        let state = serde_json::to_string(after)?;
-        transaction.execute(
-            "UPDATE effects SET completed=1,after_state=?,receipt=? WHERE seq=?",
-            params![
-                state,
-                receipt.map(serde_json::to_string).transpose()?,
-                index
-            ],
-        )?;
-        transaction.execute("INSERT INTO metadata(key,value) VALUES('expected_destination_state',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[state])?;
-        transaction.commit()?;
-        Ok(())
-    }
 }
 
 fn column_matches(remote: &RemoteColumn, column: &Column) -> bool {
@@ -593,14 +856,149 @@ fn column_matches(remote: &RemoteColumn, column: &Column) -> bool {
 }
 
 fn verify_transition(before: &RemoteState, after: &RemoteState, effect: &Effect) -> Result<()> {
+    verify_head_transition(&before.head, &after.head)?;
+    verify_effect_state(before, after, effect)
+}
+
+fn verify_head_transition(before: &Head, after: &Head) -> Result<()> {
     ensure!(
-        after.head.number == before.head.number + 1,
+        before.number.checked_add(1) == Some(after.number),
         "unexpected number of destination actions"
     );
     ensure!(
-        after.head.hash != before.head.hash,
+        !after.hash.is_empty() && after.hash != before.hash,
         "destination history did not advance"
     );
+    Ok(())
+}
+
+pub(crate) fn verify_batch_transition(
+    before: &RemoteState,
+    after: &RemoteState,
+    effects: &[Effect],
+    receipt: Option<&Value>,
+) -> Result<()> {
+    ensure!(!effects.is_empty(), "empty action batch");
+    if effects.len() == 1 {
+        verify_transition(before, after, &effects[0])?;
+    } else {
+        verify_head_transition(&before.head, &after.head)?;
+        ensure!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::PatchReferences { .. })),
+            "conditional reference patches require an observation boundary"
+        );
+        // Project only the fields each ordered effect may introduce. The existing
+        // verifier checks each projection; equality at the end checks everything
+        // the bundle was not allowed to change. No intermediate heads are assumed.
+        let mut projected = before.clone();
+        for effect in effects {
+            let table = effect.table();
+            let observed = after
+                .tables
+                .get(table)
+                .context("intended destination table is absent")?;
+            let mut next = projected.clone();
+            match effect {
+                Effect::CreateTable { columns, .. } => {
+                    let columns = observed
+                        .columns
+                        .iter()
+                        .filter(|(id, _)| {
+                            id.as_str() == "manualSort"
+                                || columns.iter().any(|column| &column.id == *id)
+                        })
+                        .map(|(id, definition)| (id.clone(), definition.clone()))
+                        .collect();
+                    next.tables.insert(
+                        table.into(),
+                        RemoteTable {
+                            columns,
+                            rows: BTreeMap::new(),
+                        },
+                    );
+                }
+                Effect::AddColumn { column, .. } => {
+                    next.tables
+                        .get_mut(table)
+                        .context("column target table is absent")?
+                        .columns
+                        .insert(
+                            column.id.clone(),
+                            observed
+                                .columns
+                                .get(&column.id)
+                                .context("intended reference column is absent")?
+                                .clone(),
+                        );
+                }
+                Effect::InsertRows { rows, .. } => {
+                    let destination = next
+                        .tables
+                        .get_mut(table)
+                        .context("row target table is absent")?;
+                    for row in rows {
+                        destination.rows.insert(
+                            row.id,
+                            observed
+                                .rows
+                                .get(&row.id)
+                                .context("intended row is missing")?
+                                .clone(),
+                        );
+                    }
+                }
+                Effect::PatchReferences { .. } => {
+                    anyhow::bail!("conditional reference batch is invalid")
+                }
+            }
+            verify_effect_state(&projected, &next, effect)?;
+            projected = next;
+        }
+        ensure!(
+            projected.tables == after.tables,
+            "aggregate destination state differs from batch intent"
+        );
+    }
+    if let Some(receipt) = receipt {
+        ensure!(
+            receipt.get("actionNum").and_then(Value::as_u64) == Some(after.head.number),
+            "write receipt does not bind observed action number"
+        );
+        ensure!(
+            receipt.get("actionHash").and_then(Value::as_str) == Some(after.head.hash.as_str()),
+            "write receipt does not bind observed action hash"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Reconciliation {
+    Unchanged,
+    Applied,
+}
+
+fn reconcile_batch(
+    before: &RemoteState,
+    current: &RemoteState,
+    effects: &[Effect],
+    receipt: Option<&Value>,
+) -> Result<Reconciliation> {
+    if before == current {
+        ensure!(
+            receipt.is_none(),
+            "received write receipt has no observed transition"
+        );
+        return Ok(Reconciliation::Unchanged);
+    }
+    verify_batch_transition(before, current, effects, receipt)
+        .context("ambiguous write does not reconcile; candidate is stale")?;
+    Ok(Reconciliation::Applied)
+}
+
+fn verify_effect_state(before: &RemoteState, after: &RemoteState, effect: &Effect) -> Result<()> {
     let table = effect.table();
     for (id, previous) in &before.tables {
         if id != table {
@@ -900,6 +1298,183 @@ mod tests {
         assert!(verify_transition(&state(2, ""), &state(3, "Owner edit"), &effect).is_err());
         assert!(verify_transition(&state(2, ""), &state(4, "Acme"), &effect).is_err());
     }
+
+    fn aggregate_example() -> (RemoteState, RemoteState, Vec<Effect>) {
+        let columns = vec![
+            column("Name", ColumnKind::Text),
+            column(
+                "Parent",
+                ColumnKind::Reference {
+                    table: "People".into(),
+                },
+            ),
+        ];
+        let effects = vec![
+            Effect::CreateTable {
+                table: "People".into(),
+                columns: vec![columns[0].clone()],
+            },
+            Effect::AddColumn {
+                table: "People".into(),
+                column: columns[1].clone(),
+            },
+            Effect::InsertRows {
+                table: "People".into(),
+                columns: columns.clone(),
+                rows: vec![DesiredRow {
+                    id: 1,
+                    fields: BTreeMap::from([("Name".into(), json!("Acme"))]),
+                    references: BTreeMap::new(),
+                }],
+                include_references: false,
+            },
+        ];
+        let before = state(2, "existing owner value");
+        let mut after = before.clone();
+        after.head = state(3, "").head;
+        after.tables.insert(
+            "People".into(),
+            RemoteTable {
+                columns: columns
+                    .iter()
+                    .map(|column| {
+                        let definition = column.grist_definition();
+                        (
+                            column.id.clone(),
+                            RemoteColumn {
+                                kind: definition["type"].as_str().unwrap().into(),
+                                formula: definition["formula"].as_str().unwrap().into(),
+                                is_formula: definition["isFormula"].as_bool().unwrap(),
+                                label: column.label.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+                rows: BTreeMap::from([(
+                    1,
+                    BTreeMap::from([("Name".into(), json!("Acme")), ("Parent".into(), json!(0))]),
+                )]),
+            },
+        );
+        (before, after, effects)
+    }
+
+    #[test]
+    fn aggregate_verification_requires_complete_intent_and_unchanged_unrelated_state() {
+        let (before, after, effects) = aggregate_example();
+        let receipt = json!({"actionNum":3,"actionHash":"hash3"});
+        verify_batch_transition(&before, &after, &effects, Some(&receipt)).unwrap();
+        type Mutation = fn(&mut RemoteState);
+        let invalid: [Mutation; 11] = [
+            |s| s.head.number += 1,
+            |s| s.head.hash = "hash2".into(),
+            |s| {
+                s.tables.get_mut("People").unwrap().rows.clear();
+            },
+            |s| {
+                s.tables
+                    .get_mut("People")
+                    .unwrap()
+                    .rows
+                    .insert(2, BTreeMap::new());
+            },
+            |s| {
+                s.tables.get_mut("People").unwrap().columns.remove("Parent");
+            },
+            |s| {
+                s.tables
+                    .get_mut("People")
+                    .unwrap()
+                    .columns
+                    .get_mut("Name")
+                    .unwrap()
+                    .kind = "Numeric".into();
+            },
+            |s| {
+                s.tables
+                    .get_mut("People")
+                    .unwrap()
+                    .rows
+                    .get_mut(&1)
+                    .unwrap()
+                    .insert("Name".into(), json!("conflict"));
+            },
+            |s| {
+                s.tables
+                    .get_mut("People")
+                    .unwrap()
+                    .rows
+                    .get_mut(&1)
+                    .unwrap()
+                    .insert("Parent".into(), json!(99));
+            },
+            |s| {
+                s.tables
+                    .get_mut("Customers")
+                    .unwrap()
+                    .rows
+                    .get_mut(&7)
+                    .unwrap()
+                    .insert("Name".into(), json!("owner edit"));
+            },
+            |s| {
+                s.tables
+                    .get_mut("Customers")
+                    .unwrap()
+                    .rows
+                    .get_mut(&7)
+                    .unwrap()
+                    .insert("Extra".into(), json!(1));
+            },
+            |s| {
+                s.tables.insert(
+                    "Unrelated".into(),
+                    RemoteTable {
+                        columns: BTreeMap::new(),
+                        rows: BTreeMap::new(),
+                    },
+                );
+            },
+        ];
+        for mutate in invalid {
+            let mut changed = after.clone();
+            mutate(&mut changed);
+            assert!(verify_batch_transition(&before, &changed, &effects, Some(&receipt)).is_err());
+        }
+        for receipt in [
+            json!({"actionNum":4,"actionHash":"hash3"}),
+            json!({"actionNum":3,"actionHash":"other"}),
+        ] {
+            assert!(verify_batch_transition(&before, &after, &effects, Some(&receipt)).is_err());
+        }
+    }
+
+    #[test]
+    fn batch_recovery_distinguishes_unchanged_complete_and_partial_results() {
+        let (before, after, effects) = aggregate_example();
+        assert_eq!(
+            reconcile_batch(&before, &before, &effects, None).unwrap(),
+            Reconciliation::Unchanged
+        );
+        assert_eq!(
+            reconcile_batch(&before, &after, &effects, None).unwrap(),
+            Reconciliation::Applied
+        );
+        let receipt = json!({"actionNum":3,"actionHash":"hash3"});
+        assert_eq!(
+            reconcile_batch(&before, &after, &effects, Some(&receipt)).unwrap(),
+            Reconciliation::Applied
+        );
+        assert!(reconcile_batch(&before, &before, &effects, Some(&receipt)).is_err());
+        let mut partial = after.clone();
+        partial.tables.get_mut("People").unwrap().rows.clear();
+        assert!(reconcile_batch(&before, &partial, &effects, None).is_err());
+        partial.head = before.head.clone();
+        assert!(reconcile_batch(&before, &partial, &effects, None).is_err());
+        let mut external = after;
+        external.head.number += 1;
+        assert!(reconcile_batch(&before, &external, &effects, None).is_err());
+    }
     #[test]
     fn one_writer_and_dependency_binding_survive_restart() {
         let path = std::env::temp_dir().join(format!("uncede-journal-{}", uuid::Uuid::new_v4()));
@@ -1064,5 +1639,204 @@ mod tests {
         let plan = reflist_plan(vec![left, right]);
         let error = effects(&plan).unwrap_err().to_string();
         assert!(error.contains("contain a cycle"), "{error}");
+    }
+
+    #[test]
+    fn batch_partition_preserves_order_and_stable_membership_ids() {
+        let effects = vec![
+            Effect::CreateTable {
+                table: "People".into(),
+                columns: vec![],
+            },
+            Effect::AddColumn {
+                table: "People".into(),
+                column: column("Name", ColumnKind::Text),
+            },
+            Effect::PatchReferences {
+                table: "People".into(),
+                rows: vec![],
+            },
+            Effect::CreateTable {
+                table: "Projects".into(),
+                columns: vec![],
+            },
+        ];
+        let first = batches(&effects).unwrap();
+        assert_eq!(first, batches(&effects).unwrap());
+        assert_eq!(
+            first
+                .iter()
+                .map(|batch| (batch.start, batch.end))
+                .collect::<Vec<_>>(),
+            [(0, 2), (2, 3), (3, 4)]
+        );
+        assert_eq!(
+            first
+                .iter()
+                .flat_map(|batch| batch.start..batch.end)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            first[0].actions(&effects, &empty_state()).unwrap(),
+            json!([
+                effects[0].action(&empty_state()).unwrap(),
+                effects[1].action(&empty_state()).unwrap()
+            ])
+        );
+        let mut changed = effects.clone();
+        changed[0] = Effect::CreateTable {
+            table: "Other".into(),
+            columns: vec![],
+        };
+        assert_ne!(first[0].id, batches(&changed).unwrap()[0].id);
+        assert!(batches(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_partition_counts_serialized_envelopes_at_the_byte_limit() {
+        let effect = |width| Effect::CreateTable {
+            table: "People".into(),
+            columns: vec![Column {
+                id: "Name".into(),
+                label: "x".repeat(width),
+                kind: ColumnKind::Text,
+            }],
+        };
+        let overhead = apply_request_size(&effect(0).action(&empty_state()).unwrap()).unwrap();
+        let effects = vec![effect(MAX_JSON_REQUEST_BYTES - overhead), effect(1)];
+        let partition = batches(&effects).unwrap();
+        assert_eq!(partition.len(), 2);
+        assert_eq!(
+            serde_json::to_vec(&partition[0].actions(&effects, &empty_state()).unwrap())
+                .unwrap()
+                .len(),
+            MAX_JSON_REQUEST_BYTES
+        );
+        assert!(partition.iter().all(|batch| {
+            serde_json::to_vec(&batch.actions(&effects, &empty_state()).unwrap())
+                .unwrap()
+                .len()
+                <= MAX_JSON_REQUEST_BYTES
+        }));
+        assert!(batches(&[effect(MAX_JSON_REQUEST_BYTES - overhead + 1)]).is_err());
+        let effects = vec![effect(350_000), effect(350_000), effect(350_000)];
+        let partition = batches(&effects).unwrap();
+        assert_eq!(
+            partition
+                .iter()
+                .map(|batch| (batch.start, batch.end))
+                .collect::<Vec<_>>(),
+            [(0, 2), (2, 3)]
+        );
+        assert_eq!(partition, batches(&effects).unwrap());
+    }
+
+    #[test]
+    fn batch_intent_and_completion_are_durable_and_all_members_commit_together() {
+        let path = std::env::temp_dir().join(format!("uncede-batch-{}", uuid::Uuid::new_v4()));
+        let expected = vec![
+            Effect::CreateTable {
+                table: "People".into(),
+                columns: vec![],
+            },
+            Effect::CreateTable {
+                table: "Projects".into(),
+                columns: vec![],
+            },
+        ];
+        let mut journal = Journal::open(&path).unwrap();
+        journal
+            .prepare(&Digest::of(b"plan"), "http://localhost/", 1, 7, &expected)
+            .unwrap();
+        let batch = batches(&expected).unwrap().remove(0);
+        let before = empty_state();
+        let request = journal.begin_batch(0, &batch, &expected, &before).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path).unwrap();
+        let (body, digest, stored, completed): (String, String, String, bool) = journal
+            .db
+            .query_row(
+                "SELECT body,request_digest,before_state,completed FROM batches WHERE seq=0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Batch>(&body).unwrap(), batch);
+        assert_eq!(
+            digest,
+            Digest::of(&serde_json::to_vec(&request).unwrap()).as_str()
+        );
+        assert_eq!(
+            serde_json::from_str::<RemoteState>(&stored).unwrap(),
+            before
+        );
+        assert!(!completed);
+        journal.db.execute_batch("CREATE TRIGGER fail_second_member BEFORE UPDATE OF completed ON effects WHEN NEW.seq=1 AND NEW.completed=1 BEGIN SELECT RAISE(ABORT, 'authored interrupted local completion'); END;").unwrap();
+        let after = state(1, "");
+        let receipt = json!({"actionNum":after.head.number,"actionHash":after.head.hash});
+        assert!(
+            journal
+                .complete_batch(0, &batch, &after, Some(&receipt))
+                .is_err()
+        );
+        let count: usize = journal
+            .db
+            .query_row(
+                "SELECT count(*) FROM effects WHERE completed=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let complete: bool = journal
+            .db
+            .query_row("SELECT completed FROM batches WHERE seq=0", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!complete);
+        assert!(
+            journal
+                .get::<RemoteState>("expected_destination_state")
+                .unwrap()
+                .is_none()
+        );
+        journal
+            .db
+            .execute_batch("DROP TRIGGER fail_second_member;")
+            .unwrap();
+        journal
+            .complete_batch(0, &batch, &after, Some(&receipt))
+            .unwrap();
+        drop(journal);
+        let journal = Journal::open(&path).unwrap();
+        let count: usize = journal
+            .db
+            .query_row(
+                "SELECT count(*) FROM effects WHERE completed=1 AND after_state=? AND receipt=?",
+                params![
+                    serde_json::to_string(&after).unwrap(),
+                    serde_json::to_string(&receipt).unwrap()
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let complete: bool = journal
+            .db
+            .query_row("SELECT completed FROM batches WHERE seq=0", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(complete);
+        assert_eq!(
+            journal
+                .get::<RemoteState>("expected_destination_state")
+                .unwrap(),
+            Some(after)
+        );
+        drop(journal);
+        fs::remove_dir_all(path).unwrap();
     }
 }

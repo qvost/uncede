@@ -1,0 +1,368 @@
+{
+  "format_version": 1,
+  "date": "2026-12-11",
+  "tasks": 10000,
+  "customers": 2000,
+  "status": "measured",
+  "timing_unit": "milliseconds",
+  "scope": "Capture import, assessment, native migration and embedded check, including controller command verification and report handling. Final native audit, standalone checker and document close are outside the timer.",
+  "source_origin": "synthetic",
+  "cache_policy": "Fresh documents and runs; shared OS and native server caches warm and uncontrolled; profile trials excluded; process-owned proxies included equally.",
+  "target_build_id": "sha256:74c08f783620b4bc4f05abccf1caab45705357c8cef56b6cfd220e481c367e3a",
+  "input_sha256": "6e1bff6743710c654bb3f15c77373c79e9d9cfef4bc68f055e7b840f68e14a0a",
+  "harness_sha256": "7a326b89545ac9f3a90c2e59cb65cde39a7b2fb43ded444649d7c9b84a351493",
+  "route_harness_sha256": "f790cbc86bc5d4dac232ac32f062a9c5abb969a407f8ce3f021607525e045a96",
+  "builds": {
+    "after": {
+      "cli_sha256": "8688e257397b0ab8ec659b2b2f777331dd79c78a5df2babdae7ad31249f4aba8",
+      "checker_sha256": "3ca15bc3563e2812d483e11c089a2ea2f9fd7838bafc77013a40f8d1a375031b"
+    },
+    "before": {
+      "cli_sha256": "1449e65a93e8436b664b5f127fe290e513757107b59a44a298d2fd53398e282a",
+      "checker_sha256": "3ca15bc3563e2812d483e11c089a2ea2f9fd7838bafc77013a40f8d1a375031b"
+    }
+  },
+  "changed_files": [
+    "crates/migrate/src/journal.rs",
+    "crates/migrate/src/grist.rs",
+    "crates/migrate/src/protocol_tests.rs"
+  ],
+  "measurements": {
+    "before": {
+      "median_ms": 7354.151001,
+      "median_migrate_and_check_command_ms": 5264.457897,
+      "median_capture_import_ms": 601.884355,
+      "median_assessment_ms": 1153.770761,
+      "median_child_cpu_ms": 3465.2360000000003,
+      "median_journal_bytes": 15409152,
+      "runs": 5,
+      "range_ms": [
+        6549.159609,
+        8327.222368
+      ],
+      "timed_http_requests_per_run": [
+        123
+      ],
+      "timed_http_errors": 0
+    },
+    "after": {
+      "median_ms": 7125.621722,
+      "median_migrate_and_check_command_ms": 4694.527451,
+      "median_capture_import_ms": 652.337194,
+      "median_assessment_ms": 1094.568782,
+      "median_child_cpu_ms": 3471.670999999998,
+      "median_journal_bytes": 29401088,
+      "runs": 5,
+      "range_ms": [
+        6609.962776,
+        7780.50895
+      ],
+      "timed_http_requests_per_run": [
+        77
+      ],
+      "timed_http_errors": 0
+    }
+  },
+  "trials": [
+    {
+      "system": "before",
+      "pair": 1,
+      "elapsed_ms": 7247.854576,
+      "migrate_and_check_command_ms": 5264.457897,
+      "capture_import_ms": 591.653533,
+      "assessment_ms": 1108.251884,
+      "child_cpu_ms": 3465.2360000000003,
+      "timed_http_requests": 123,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 15409152,
+      "retained_bytes": 175561854,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "28a35bbc95bf963286b07fb20954ec80b1f4e1db8605e0a7b58001d5c122a679",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "after",
+      "pair": 1,
+      "elapsed_ms": 7135.965081,
+      "migrate_and_check_command_ms": 5031.396619,
+      "capture_import_ms": 627.797595,
+      "assessment_ms": 1196.775437,
+      "child_cpu_ms": 3531.9379999999987,
+      "timed_http_requests": 77,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 29401088,
+      "retained_bytes": 189512238,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "d3a68e3c7251da2139279d77b1b36b1e258ec93eec93ac2d0b15de09630188e6",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "before",
+      "pair": 2,
+      "elapsed_ms": 7354.151001,
+      "migrate_and_check_command_ms": 5325.297757,
+      "capture_import_ms": 601.884355,
+      "assessment_ms": 1153.770761,
+      "child_cpu_ms": 3471.9540000000025,
+      "timed_http_requests": 123,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 15409152,
+      "retained_bytes": 175563390,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "1006468b724b0b98dd9625fc1bc8640542a74cbcd2c62a044d392ce9cad2fd77",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "after",
+      "pair": 2,
+      "elapsed_ms": 7125.621722,
+      "migrate_and_check_command_ms": 4694.527451,
+      "capture_import_ms": 1068.109302,
+      "assessment_ms": 1094.568782,
+      "child_cpu_ms": 3471.670999999998,
+      "timed_http_requests": 77,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 29401088,
+      "retained_bytes": 189513766,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "c78d9b9f3d9bdd6386bb6fa194a7a8efcfc07c79c7ef66eaf122cc0c9878f4ec",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "before",
+      "pair": 3,
+      "elapsed_ms": 6549.159609,
+      "migrate_and_check_command_ms": 4583.389365,
+      "capture_import_ms": 586.642319,
+      "assessment_ms": 1104.173495,
+      "child_cpu_ms": 3449.5640000000003,
+      "timed_http_requests": 123,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 15409152,
+      "retained_bytes": 175564936,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "968e712ef4ab3404d75891b5188c5fae28af97b001dc5dd6ae48bfe951fd1154",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "after",
+      "pair": 3,
+      "elapsed_ms": 7780.50895,
+      "migrate_and_check_command_ms": 5246.763009,
+      "capture_import_ms": 652.337194,
+      "assessment_ms": 1595.708542,
+      "child_cpu_ms": 3466.3510000000024,
+      "timed_http_requests": 77,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 29401088,
+      "retained_bytes": 189515311,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "ccfea89e4e2877cefc866801f9687b813906a4faa433719b14da221ce1ca7d35",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "before",
+      "pair": 4,
+      "elapsed_ms": 8327.222368,
+      "migrate_and_check_command_ms": 5824.498041,
+      "capture_import_ms": 1063.460059,
+      "assessment_ms": 1171.187594,
+      "child_cpu_ms": 3470.0349999999976,
+      "timed_http_requests": 123,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 15409152,
+      "retained_bytes": 175566462,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "e75d4914b33539876bd7dd44faeeba64884ae9e9cf4fa8164558008403d69233",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "after",
+      "pair": 4,
+      "elapsed_ms": 6609.962776,
+      "migrate_and_check_command_ms": 4662.45037,
+      "capture_import_ms": 583.553252,
+      "assessment_ms": 1089.506609,
+      "child_cpu_ms": 3432.5369999999966,
+      "timed_http_requests": 77,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 29401088,
+      "retained_bytes": 189516848,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "acdc5ae5bb6dbc963b19d23de15a8ca522834e5aafdb84f9f0825b58964afcc2",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "before",
+      "pair": 5,
+      "elapsed_ms": 7547.556591,
+      "migrate_and_check_command_ms": 4550.47836,
+      "capture_import_ms": 602.313802,
+      "assessment_ms": 2124.64715,
+      "child_cpu_ms": 3430.3189999999963,
+      "timed_http_requests": 123,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 15409152,
+      "retained_bytes": 175568008,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "edce9849743342f386cb480dec65337304186f054efb0b4c2fc53f499df55787",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    },
+    {
+      "system": "after",
+      "pair": 5,
+      "elapsed_ms": 6878.503668,
+      "migrate_and_check_command_ms": 4494.454374,
+      "capture_import_ms": 1017.752652,
+      "assessment_ms": 1088.72109,
+      "child_cpu_ms": 3530.630000000003,
+      "timed_http_requests": 77,
+      "timed_http_errors": 0,
+      "inserted_rows": 12000,
+      "journal_bytes": 29401088,
+      "retained_bytes": 189518387,
+      "status": "passed",
+      "checker": {
+        "verdict": "partial",
+        "statuses": {
+          "matched": 68005,
+          "unresolved": 30002
+        },
+        "captured_reads_matched": 68005,
+        "captured_reads": 68005
+      },
+      "standalone_checker_exit": 2,
+      "result_sha256": "34548a8b2bd90b091075911f5568c488229999b65a500e2b65e206c526bf523e",
+      "audit_sha256": "7ce861eb59bf9961b337b8726ca7c3ac7fa6326f5ed56c190ab95bdb6ed0cbbc"
+    }
+  ],
+  "excluded_profile_trials": [
+    {
+      "system": "before",
+      "result_sha256": "d773cddb7c5e2cd5ae8cb27a50cac74792d2daca530d8863007afd3f6b095722",
+      "status": "passed"
+    },
+    {
+      "system": "after",
+      "result_sha256": "8e9f1f221dd86a9c184b5454baaff757716f1e6854e90745cede725deb47d15b",
+      "status": "passed"
+    }
+  ],
+  "artifact_sha256": {
+    "comparison.json": "b37cec87ed1fcd47e173a8e1af64f5dec237f0c7cfa7cec63a1b905a0dddef05",
+    "summary.json": "e366d995bae6b279e18bf15b17aacf24783a7cf49904a7f78299f2c951cc410d",
+    "limiter-review.json": "1d32c0e5205525c3f20278b06f821be341ef4fbc4f82f41b62bf4a1f10028f38",
+    "completion.json": "2c508cd24e3a48c9f4063668e9ec6a766ff8f6f702c19730ea9470279059d59c"
+  },
+  "limits": [
+    "Same host with warm uncontrolled OS/native caches.",
+    "100 ms native process sampling misses short-lived child CPU and counts shared RSS repeatedly.",
+    "Python cProfile describes the controller, not Rust/native stack attribution.",
+    "Ranges overlap and one measured pair regressed.",
+    "Source data is synthetic. Source-native edit trace and sharing obligations remain unresolved.",
+    "Trusted disposable Grist fixture used unsandboxed Python.",
+    "Raw trial evidence and binaries remain local.",
+    "Backup and fresh restoration are outside this campaign."
+  ],
+  "median_reduction_ms": 228.52927900000032,
+  "median_reduction_percent": 3.1074869005127232
+}

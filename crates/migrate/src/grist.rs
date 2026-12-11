@@ -4,7 +4,7 @@ use reqwest::{
     blocking::{Client, Response},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -177,11 +177,17 @@ impl GristConnection {
         Ok(access)
     }
 
-    pub(crate) fn apply(&self, document: &str, action: &Value) -> Result<Value> {
+    pub(crate) fn apply(&self, document: &str, actions: &Value) -> Result<Value> {
+        ensure!(
+            actions
+                .as_array()
+                .is_some_and(|actions| !actions.is_empty() && actions.iter().all(Value::is_array)),
+            "apply requires a nonempty ordered action array"
+        );
         self.json(
             Method::POST,
             &["api", "docs", document, "apply"],
-            Some(&json!([action])),
+            Some(actions),
         )
     }
 
@@ -457,6 +463,7 @@ pub(crate) struct RemoteColumn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn isolation_requires_complete_effective_owner_inventory() {
         let private = json!({"users":[{"id":7,"access":"owners","parentAccess":null}]});
