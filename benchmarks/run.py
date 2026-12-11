@@ -969,7 +969,7 @@ def main():
                                                  stale_driver.read_bytes(), "checker_stale_probe_driver")
         (out / stale_driver_receipt["path"]).chmod(0o700)
     implementation = []
-    for name in ("run.py", "support.py", "gap_controls.py", "extended_controls.py", "operational_controls.py", "offline_control.py", "fault_controls.py", "permission_controls.py", "inventory_controls.py", "null_controls.py", "allocation_controls.py", "native_trace_controls.py", "stale_trace_controls.py", "restart_controls.py", "verify.py", "score.py", "suite.json", "seed-workspace.json", "provenance.json"):
+    for name in ("run.py", "support.py", "gap_controls.py", "extended_controls.py", "operational_controls.py", "offline_control.py", "fault_controls.py", "permission_controls.py", "inventory_controls.py", "null_controls.py", "allocation_controls.py", "native_trace_controls.py", "stale_trace_controls.py", "native_campaign.py", "evidence_integrity.py", "restart_controls.py", "verify.py", "score.py", "suite.json", "seed-workspace.json", "provenance.json"):
         implementation.append(top_evidence.write(Path("tool/implementation") / name,
                                                  (HERE / name).read_bytes(), "benchmark_implementation"))
     metadata = top_evidence.put("environment", {

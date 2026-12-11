@@ -54,7 +54,8 @@ class BundleControls(unittest.TestCase):
             self.assertEqual(retained.read_bytes(), original.read_bytes())
             self.assertTrue(os.access(retained, os.X_OK))
         sources = {Path(item["path"]).name for item in environment["implementation"]}
-        self.assertTrue({"native_trace_controls.py", "stale_trace_controls.py"} <= sources)
+        self.assertTrue({"native_trace_controls.py", "stale_trace_controls.py",
+                         "native_campaign.py", "evidence_integrity.py"} <= sources)
         self.assertEqual(verify(out)["status"], "bundle_integrity_and_scoring_verified")
 
     def test_changed_checker_helper_bytes_fail_bundle_verification(self):

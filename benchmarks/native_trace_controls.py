@@ -10,86 +10,22 @@ import json
 import math
 from pathlib import Path
 import re
-import stat
 import time
 import urllib.parse
 
+from evidence_integrity import BoundedCas, bounded_bytes, retain_closure
 from fault_controls import FaultProxy
-from operational_controls import invoke, require
+from native_campaign import Campaign, CliEvaluation
+from operational_controls import require
 from support import Grist, encoded, independent_state, read_object, read_ref, sha
 
 
-MAX_OBJECT = 64 * 1024 * 1024
-MAX_TOTAL = 128 * 1024 * 1024
-MAX_OBJECTS = 2048
 FORMULA_INPUTS = [7, -7, 0, -2147483648, 2147483647]
 
 
-def bounded_bytes(path, limit=MAX_OBJECT):
-    metadata = path.lstat()
-    require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= limit,
-            "native evidence must be a bounded regular file")
-    with path.open("rb") as stream:
-        raw = stream.read(limit + 1)
-    require(len(raw) <= limit, "native evidence exceeded its byte bound")
-    return raw
-
-
-class BoundedCas:
-    """Read each content object once within a shared closure budget."""
-
-    def __init__(self, directory):
-        self.directory = Path(directory)
-        self.objects = {}
-        self.bytes = 0
-
-    def read(self, key):
-        require(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key),
-                "invalid native content identity")
-        if key not in self.objects:
-            remaining = MAX_TOTAL - self.bytes
-            require(len(self.objects) < MAX_OBJECTS and remaining > 0,
-                    "native evidence closure exceeds aggregate bounds")
-            raw = bounded_bytes(self.directory / "objects" / key, min(MAX_OBJECT, remaining))
-            require(sha(raw) == key, "native CAS evidence failed integrity validation")
-            self.objects[key] = raw
-            self.bytes += len(raw)
-        return self.objects[key]
-
-
-def artifact_dependencies(value):
-    """Follow content references, excluding fingerprints and rule identities."""
-    if not isinstance(value, dict) or value.get("format_version") != 1:
-        return []
-    keys = [value[name] for name in ("capture", "contract", "plan", "candidate", "parent")
-            if isinstance(value.get(name), str)]
-    keys.extend(key for finding in value.get("findings", []) for key in finding["evidence"])
-    keys.extend(observation["response"]["body"] for observation in value.get("observations", []))
-    if value.get("kind") == "destination_probe_trace":
-        keys.extend(value["receipts"])
-    elif value.get("kind") in ("grist_read", "grist_disposable_edit"):
-        keys.append(value["body"])
-    return keys
-
-
 def retain_destination_closure(evidence, directory, label, roots):
-    """Retain every reachable candidate, evaluation, probe and response object."""
-    cas, pending, edges = BoundedCas(directory), list(roots), {}
-    while pending:
-        key = pending.pop()
-        if key in edges:
-            continue
-        dependencies = artifact_dependencies(json.loads(cas.read(key)))
-        edges[key] = dependencies
-        pending.extend(dependencies)
-    files = [evidence.write(Path("native-destination-objects") / label / key, raw,
-                            "native_destination_cas_object") for key, raw in sorted(cas.objects.items())]
-    index = evidence.put("native-" + label + "-object-closure", {
-        "roots": roots, "objects": files, "dependencies": edges,
-        "distinct_objects": len(cas.objects), "bytes": cas.bytes,
-        "scope": "Reachable content-addressed observations. Fingerprints and reviewed rule identities are values, not CAS references."},
-        "native_destination_cas_index")
-    return [index, *files]
+    return retain_closure(evidence, directory, Path("native-destination-objects") / label,
+                          roots, purpose="native_destination")
 
 
 class NativeInputs:
@@ -241,11 +177,11 @@ class NativeInputs:
     def trace_arguments(self):
         return [argument for key, _ in self.traces.values() for argument in ("--source-trace", key)]
 
-    def retain(self, evidence):
-        files = []
-        for key, raw in sorted((self.capture_graph | self.graph).items()):
-            files.append(evidence.write(Path("native-source-input/objects") / key, raw, "raw_capture"))
-        return evidence.put("native-source-input-index", {"capture": self.capture,
+    def retain(self, evidence, relative="native-source-input/objects", name="native-source-input-index"):
+        files = retain_closure(evidence, self.source, relative,
+            [self.capture, self.contract_key, *[key for key, _ in self.traces.values()]],
+            purpose="native_source")
+        return evidence.put(name, {"capture": self.capture,
             "contract": self.contract_key, "traces": {o: key for o, (key, _) in self.traces.items()},
             "source_origin": "native", "source_api_access": False, "objects": files,
             "provenance_boundary": "Collector provenance is a retained trusted assertion. CAS integrity and exact declared sequences are validated locally; native service authentication is not independently proved by this benchmark."},
@@ -363,61 +299,16 @@ def numeric_query_values(receipt):
 
 
 def create_pair(run, inputs, client, proxy, label):
-    pair = []
-    for side in ("candidate", "probe"):
-        root = run.root / "native-traces" / label / side
-        capture, directory = root / "capture", root / "run"
-        inputs.copy_capture(capture)
-        assessment = invoke(run, label + "-" + side + "-assess", ["assess", "--capture", capture,
-            "--out", directory, *inputs.assess_args], proxy.url)
-        require(assessment["code"] == 0, "native pair assessment failed")
-        require(json.loads(bounded_bytes(directory / "contract.ref", 16384))["digest"] == inputs.contract_key,
-                "native pair re-freezing changed the declared contract")
-        migration = invoke(run, label + "-" + side + "-migrate", ["migrate", "--run", directory,
-            "--grist-url", proxy.url, "--workspace", run.workspace], proxy.url)
-        require(migration["code"] in {0, 2}, "native pair migration failed")
-        candidate = read_ref(directory, "candidate")
-        document = candidate["destination"]["document_id"]
-        require(document in proxy.documents and candidate["capture"] == inputs.capture
-                and candidate["contract"] == inputs.contract_key,
-                "native candidate differs from its owned source dependencies")
-        inputs.copy_traces(directory)
-        run.created.append(document)
-        pair.append((directory, candidate, client.snapshot(document)))
-    require(pair[0][1]["tables"] == pair[1][1]["tables"], "native pair correspondence differs")
-    require(pair[0][2]["tables"] == pair[1][2]["tables"], "native pair initial contents differ")
-    return pair
+    return Campaign(run, inputs, client, endpoint=proxy.url,
+                    relative=Path("native-traces") / label, label=label,
+                    allowed_documents=proxy.documents).prepare()
 
 
 def evaluate_pair(run, inputs, client, proxy, pair, label):
-    directory, candidate, before = pair[0]
-    probe = pair[1][1]["destination"]["document_id"]
-    start = len(proxy.edits)
-    result = invoke(run, label + "-check", ["check", "--run", directory,
-        *inputs.trace_arguments(), "--probe-copy", probe], proxy.url)
-    require(result["code"] in {0, 2} and isinstance(result["result"], dict), "native checker failed")
-    report = result["result"]["result"]
-    require(report == read_object(directory, result["result"]["evaluation"])
-            and report["capture"] == inputs.capture and report["contract"] == inputs.contract_key
-            and report["source_origin"] == "native" and report["destination"] == candidate["destination"],
-            "native report CAS or dependency binding differs")
-    findings = {f["obligation"]: f for f in report["findings"]}
-    require(len(findings) == len(report["findings"])
-            and findings.keys() == {o["id"] for o in inputs.contract["obligations"]},
-            "native finding inventory differs")
-    after = client.snapshot(candidate["destination"]["document_id"])
-    restored = client.snapshot(probe)
-    require(before["tables"] == after["tables"] == restored["tables"],
-            "native candidate or disposable copy contents were not restored")
-    executed = {"source_origin": "native", "source_api_access": False, "candidate": candidate,
-        "evaluation": result["result"]["evaluation"], "report": report,
-        "before": before, "after": after, "restored_probe": restored,
-        "edit_observations": proxy.edits[start:]}
-    receipt = run.evidence.put("native-" + label + "-execution", executed, "native_destination_trace")
-    candidate_key = json.loads(bounded_bytes(directory / "candidate.ref", 16384))["digest"]
-    closure = retain_destination_closure(run.evidence, directory, label,
-                                        [candidate_key, result["result"]["evaluation"]])
-    return findings, proxy.edits[start:], [result["receipt"], receipt, *closure]
+    outcome = pair.evaluate(CliEvaluation(proxy))
+    report = outcome.reports["evaluation"][1]
+    return ({f["obligation"]: f for f in report["findings"]},
+            outcome.details["edit_observations"], outcome.receipts)
 
 
 def state_after_edit(edits, expected):
@@ -429,7 +320,7 @@ def state_after_edit(edits, expected):
 def collect_healthy(run, inputs, client, source):
     with NativeTraceProxy(client, run.evidence) as proxy:
         pair = create_pair(run, inputs, client, proxy, "healthy")
-        candidate = pair[0][1]
+        candidate = pair.original.candidate
         for label in ("rename", "reassign"):
             edit = inputs.traces[inputs.controls[label + "_obligation"]][1]["steps"][0]["edit"]
             _, row, column = cell(candidate, edit["record"], edit["property"])
@@ -440,12 +331,12 @@ def collect_healthy(run, inputs, client, source):
         require(all(findings[o["id"]]["status"] == "matched"
                     for o in inputs.contract["obligations"] if o["required"]),
                 "native healthy positive control did not match every required obligation")
-        controls, candidate = inputs.controls, pair[0][1]
+        controls, candidate = inputs.controls, pair.original.candidate
         for label, case, finding_label in (("rename", "P02", "reference_after_rename"),
                                            ("reassign", "P03", "reference_after_reassignment")):
             obligation = controls[label + "_obligation"]
             trace_key, trace = inputs.traces[obligation]
-            key, native = probe_receipt(pair[0][0], findings[obligation], trace_key, trace["steps"])
+            key, native = probe_receipt(pair.original.directory, findings[obligation], trace_key, trace["steps"])
             edit = trace["steps"][0]["edit"]
             table, row, column = cell(candidate, edit["record"], edit["property"])
             value = edit["value"] if label == "rename" else cell(candidate, edit["target"], controls["customer_title"])[1]
@@ -456,7 +347,7 @@ def collect_healthy(run, inputs, client, source):
                          [source, proof, *receipts])
         obligation = controls["formula_obligation"]
         trace_key, trace = inputs.traces[obligation]
-        key, native = probe_receipt(pair[0][0], findings[obligation], trace_key, trace["steps"])
+        key, native = probe_receipt(pair.original.directory, findings[obligation], trace_key, trace["steps"])
         values = numeric_query_values(native)
         proof = run.evidence.put("native-P04-probe", {"artifact": key, "trace": native,
             "source_trace": trace_key}, "native_destination_trace")
@@ -469,8 +360,7 @@ def collect_mutant(run, inputs, client, source, case):
     with NativeTraceProxy(client, run.evidence) as proxy:
         pair = create_pair(run, inputs, client, proxy, label)
         controls = inputs.controls
-        changes = []
-        for index, (directory, candidate, before) in enumerate(pair):
+        def change(candidate):
             document = candidate["destination"]["document_id"]
             query = controls["reference_query"] if case == "M03" else controls["formula_query"]
             table, row, column = cell(candidate, query["record"], query["property"])
@@ -482,16 +372,11 @@ def collect_mutant(run, inputs, client, source, case):
                 operand_column = cell(candidate, operand["record"], operand["property"])[2]
                 formula = "6" if case == "M04" else "$" + operand_column + " + 3"
                 client.column(document, table, column, {"type": "Numeric", "isFormula": True, "formula": formula})
-            after = client.snapshot(document)
-            changes.append({"document": document, "before": before, "after": after})
-            pair[index] = (directory, candidate, after)
-        mutation = run.evidence.put("native-" + case + "-mutation", {
-            "mechanism": label, "actual_native_mutations": changes,
-            "candidate_mapping_changed": False, "source_evidence_changed": False}, "mutant_manifest")
+        mutation = pair.mutate(label, change)
         findings, edits, receipts = evaluate_pair(run, inputs, client, proxy, pair, label)
         obligation = controls["rename_obligation" if case == "M03" else "formula_obligation"]
         trace_key, trace = inputs.traces[obligation]
-        key, native = probe_receipt(pair[0][0], findings[obligation], trace_key, trace["steps"],
+        key, native = probe_receipt(pair.original.directory, findings[obligation], trace_key, trace["steps"],
                                     changed=True, negative=case == "M03")
         if case == "M03":
             require(native.get("edit_observations") and native["edit_observations"][0]["actual"] == "South renamed"

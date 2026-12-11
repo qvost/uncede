@@ -90,10 +90,10 @@ class NativeCasBoundaries(unittest.TestCase):
         first, second = store(self.root, {"authored": 1}), store(self.root, {"authored": 2})
         loader = SimpleNamespace(cas=BoundedCas(self.root))
         capture_graph, trace_graph = {}, {}
-        with patch("native_trace_controls.MAX_OBJECTS", 1):
+        with patch("evidence_integrity.MAX_OBJECTS", 1):
             NativeInputs.object(loader, first, capture_graph)
             NativeInputs.object(loader, first, trace_graph)
-            with patch("native_trace_controls.bounded_bytes") as read:
+            with patch("evidence_integrity.bounded_bytes") as read:
                 with self.assertRaisesRegex(ValueError, "aggregate bounds"):
                     NativeInputs.object(loader, second, trace_graph)
                 read.assert_not_called()
@@ -105,7 +105,7 @@ class NativeCasBoundaries(unittest.TestCase):
         first, second = store(self.root, {"authored": 1}), store(self.root, {"authored": 222})
         sizes = [(self.root / "objects" / key).stat().st_size for key in (first, second)]
         cas = BoundedCas(self.root)
-        with patch("native_trace_controls.MAX_TOTAL", sum(sizes) - 1):
+        with patch("evidence_integrity.MAX_TOTAL", sum(sizes) - 1):
             cas.read(first)
             with patch.object(Path, "open", side_effect=AssertionError("oversized object was opened")):
                 with self.assertRaisesRegex(ValueError, "bounded regular file"):

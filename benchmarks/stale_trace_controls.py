@@ -9,13 +9,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import re
-import subprocess
 import time
 
 from native_trace_controls import NativeInputs, bounded_bytes, cell, probe_receipt
-from operational_controls import invoke, require
-from support import ROOT, file_sha, read_object, read_ref, sha
+from native_campaign import Campaign, StaleEvaluation
+from operational_controls import require
+from support import file_sha, read_object, sha
 
 
 STALE_REASON = "disposable probe initial state is not the admitted candidate state"
@@ -100,60 +99,6 @@ def admit_execution(directory, result, inputs, candidate, probe):
     return {"findings": {"formula_edits": rejected["status"]}}, positive, stale, binding
 
 
-def create_pair(run, inputs):
-    pair = []
-    for side in ("candidate", "probe"):
-        root = run.root / "stale-trace-controls" / side
-        capture, directory = root / "capture", root / "run"
-        inputs.copy_capture(capture)
-        assessed = invoke(run, "stale-" + side + "-assess", ["assess", "--capture", capture,
-            "--out", directory, *inputs.assess_args], run.grist_url)
-        require(assessed["code"] == 0, "stale control native assessment failed")
-        require(json.loads(bounded_bytes(directory / "contract.ref", 16384))["digest"] == inputs.contract_key,
-                "stale control re-freezing changed its native declared contract")
-        migrated = invoke(run, "stale-" + side + "-migrate", ["migrate", "--run", directory,
-            "--grist-url", run.grist_url, "--workspace", run.workspace], run.grist_url)
-        require(migrated["code"] in {0, 2}, "stale control native migration failed")
-        candidate = read_ref(directory, "candidate")
-        require(candidate["capture"] == inputs.capture and candidate["contract"] == inputs.contract_key
-                and candidate["destination"]["base_url"].rstrip("/") == run.grist_url.rstrip("/"),
-                "stale control candidate source or destination differs")
-        document = candidate["destination"]["document_id"]
-        run.client.register(document)
-        run.created.append(document)
-        inputs.copy_traces(directory)
-        pair.append((directory, candidate, run.client.snapshot(document)))
-    require(pair[0][1]["tables"] == pair[1][1]["tables"]
-            and pair[0][2]["tables"] == pair[1][2]["tables"]
-            and pair[0][1]["destination"]["document_id"] != pair[1][1]["destination"]["document_id"],
-            "stale control copies differ before native evaluation")
-    return pair
-
-
-def invoke_driver(run, binary, arguments):
-    environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8",
-                   "GRIST_API_KEY": run.client._token}
-    command = [str(binary), *map(str, arguments)]
-    began = time.perf_counter_ns()
-    process = subprocess.run(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180, check=False)
-    run.command_count += 1
-    require(len(process.stdout) <= 16 * 1024 * 1024 and len(process.stderr) <= 1024 * 1024,
-            "stale native driver exceeded output bound")
-    stdout, stderr = process.stdout.decode(), process.stderr.decode()
-    try:
-        parsed = json.loads(stdout)
-    except ValueError:
-        parsed = None
-    elapsed = time.perf_counter_ns() - began
-    receipt = run.evidence.put("stale-native-driver", {"command": command,
-        "executable_sha256": file_sha(binary), "returncode": process.returncode,
-        "stdout": stdout, "stderr": stderr, "parsed": parsed, "elapsed_ns": elapsed,
-        "environment_names": sorted(environment), "source_api_access": False}, "candidate_report")
-    run.timing.append({"phase": "stale-native-driver", "elapsed_ns": elapsed, "returncode": process.returncode})
-    require(process.returncode == 0 and isinstance(parsed, dict), "stale native driver did not complete; see receipt")
-    return parsed, receipt
-
 
 def collect(run):
     inputs = NativeInputs(run.native_source_run)
@@ -165,38 +110,26 @@ def collect(run):
     binary_receipt = run.evidence.write("stale-trace-controls/driver/stale_probe", driver_bytes, "checker_control_binary")
     binary = run.root / binary_receipt["path"]
     binary.chmod(0o500)
-    inputs_receipts = [run.evidence.write(Path("stale-trace-controls/source-input/objects") / key,
-                      raw, "raw_capture") for key, raw in sorted((inputs.capture_graph | inputs.graph).items())]
-    source = run.evidence.put("stale-native-source-input", {"capture": inputs.capture,
-        "contract": inputs.contract_key, "source_traces": {o: key for o, (key, _) in inputs.traces.items()},
-        "objects": inputs_receipts, "source_origin": "native", "source_api_access": False,
-        "provenance_boundary": "Native origin is the retained collector assertion. CAS and exact declared sequences are checked locally."}, "native_source_trace")
-    pair = create_pair(run, inputs)
-    directory, candidate, before = pair[0]
-    probe = pair[1][1]["destination"]["document_id"]
-    result, driver_receipt = invoke_driver(run, binary, ["--store", directory, "--probe-copy", probe,
-        "--formula-obligation", inputs.controls["formula_obligation"], *inputs.trace_arguments()])
+    source = inputs.retain(run.evidence, "stale-trace-controls/source-input/objects", "stale-native-source-input")
+    pair = Campaign(run, inputs, run.client, endpoint=run.grist_url,
+                    relative="stale-trace-controls", label="stale").prepare()
+    directory, candidate, before = pair.original.directory, pair.original.candidate, pair.original.before
+    probe = pair.probe.document
+    outcome = pair.evaluate(StaleEvaluation(binary, sha(driver_bytes), inputs.controls["formula_obligation"]))
+    result = outcome.details["driver"]
     require(file_sha(binary) == sha(driver_bytes), "pinned stale driver changed during execution")
     observations, positive, stale, binding = admit_execution(directory, result, inputs, candidate, probe)
     after, restored = run.client.snapshot(candidate["destination"]["document_id"]), run.client.snapshot(probe)
     require(before == after and restored["tables"] == before["tables"],
             "stale control original changed or disposable copy was not restored")
-    objects, total = [], 0
-    paths = sorted((directory / "objects").iterdir())
-    require(len(paths) <= 2048, "stale native evidence inventory exceeds bound")
-    for path in paths:
-        require(re.fullmatch(r"[0-9a-f]{64}", path.name), "stale native object identity is invalid")
-        raw = bounded_bytes(path)
-        total += len(raw)
-        require(total <= 128 * 1024 * 1024 and sha(raw) == path.name, "stale native evidence closure failed its bound or digest")
-        objects.append(run.evidence.write(Path("stale-trace-controls/objects") / path.name, raw, "native_destination_trace"))
+    objects = [item for item in outcome.receipts if item["kind"] == "native_destination_cas_object"]
     proof = run.evidence.put("stale-native-state-bindings", {"candidate": candidate,
         "source_trace": inputs.traces[inputs.controls["formula_obligation"]][0],
         "positive_evaluation": positive, "stale_evaluation": stale, "binding": binding,
         "before": before, "after": after, "restored_probe": restored, "objects": objects,
         "positive_probe": result["positive_destination_probe"], "state_binding": result["state_binding"],
         "scope": "Actual native source/destination sequence matched before the external copy edit. An actual in-process stale grant was rejected. Saved reports are not submitted. Restored contents are not a fresh positive evaluation."}, "state_bindings")
-    return observations, [source, binary_receipt, driver_receipt, proof, *objects]
+    return observations, [source, binary_receipt, proof, *outcome.receipts]
 
 
 def execute(run, _fixture=None):
