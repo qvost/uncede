@@ -1,0 +1,1008 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Uncede | Shaligram Labs</title>
+    <meta
+      name="description"
+      content="Move selected Notion databases to self-hosted Grist and check how their references and formulas behave. Try the example and read the paper."
+    />
+    <link rel="icon" href="./mark.svg" />
+    <link rel="preload" href="./links.webp" as="image" />
+    <link rel="stylesheet" href="/src/style.css" />
+    <link rel="stylesheet" href="/src/paper.css" />
+  </head>
+  <body>
+    <main id="home">
+      <div id="root"></div>
+      <noscript>
+        <h1>Uncede</h1>
+        <a href="https://github.com/qvost/uncede">Source code</a>
+        <style>
+          .experiment-link,
+          .contents-toggle {
+            display: none;
+          }
+          .paper aside {
+            position: static;
+            max-height: none;
+          }
+        </style>
+      </noscript>
+      <article id="research" class="paper" aria-labelledby="paper-title">
+        <div class="article-grid">
+          <aside>
+            <div class="reader-actions">
+              <a href="#home">Uncede</a>
+              <a href="./uncede_paper.pdf">Open full PDF</a>
+              <button type="button" aria-controls="contents" class="contents-toggle">Contents</button>
+            </div>
+            <nav id="contents" aria-label="Paper contents">
+              <a href="#abstract">Abstract</a>
+              <a href="#introduction">Introduction</a>
+              <a href="#model">Scope and model</a>
+              <a href="#architecture">Architecture</a>
+              <a href="#recovery">Recovery</a>
+              <a href="#evaluation">Evaluation</a>
+              <a href="#controls">Compare five cases</a>
+              <a href="#timing">Compare timings</a>
+              <a href="#related">Related work</a>
+              <a href="#limits">Limits</a>
+              <a href="#conclusion">Conclusion</a>
+              <a href="#references">References</a>
+              <a href="#appendix">Appendix</a>
+            </nav>
+          </aside>
+          <div class="manuscript">
+            <h2 id="paper-title">Uncede: Independently checking behavior when migrating cloud workspaces</h2>
+            <address>
+              <a href="mailto:qvostwon@gmail.com">Siddid Pandey</a><br />Shaligram Labs, Kathmandu, Nepal
+            </address>
+
+            <section id="abstract">
+              <h3>Abstract</h3>
+              <p>
+                A successful import does not establish that the destination preserves references, formulas, or
+                responses to edits. A copied formula result can match the source until its input changes. Two
+                records with the same display name can also be merged without an obvious difference in a table
+                view. This paper presents Uncede, a local Rust system for bounded Notion-to-Grist migration. A
+                deterministic migration program reconstructs a candidate document. A separately implemented
+                checker regenerates a fixed behavior contract from retained source responses, validates the
+                proposed identity correspondence, and compares actual destination observations. Each
+                obligation receives a matched, changed, or unresolved finding. Missing source edit evidence
+                stays unresolved. A SQLite journal binds durable write intent to exact request bytes and
+                reconciles interrupted native operations before retrying. The current implementation passed
+                211 Rust tests, 202 Python tests, and native integration and recovery controls. In an earlier
+                optimization campaign, each of 36 synthetic-source routes inserted 12,000 rows, audited 46,000
+                fields, and retained 68,005 matched and 30,002 unresolved findings. Those runs remained
+                partial. Five alternating pairs per storage setup showed 4.8% and 2.4% lower median CLI CPU
+                use; elapsed-time improvement was not established. An excluded allocation diagnostic recorded
+                16.7% fewer requested bytes. The retained evidence supports explicit claims about the tested
+                behavior and recovery paths. It does not establish unrestricted Notion compatibility or
+                complete workspace equivalence.
+              </p>
+            </section>
+
+            <section id="introduction">
+              <h3>Introduction</h3>
+              <p>
+                Cloud workspaces contain more than stored values. A relation identifies a record, a formula
+                defines a response to future inputs, and access settings determine who can observe or change
+                the result. Moving a table can preserve its visible cells while changing these behaviors. A
+                migration needs to state what it preserves and supply evidence that the destination satisfies
+                those claims.
+              </p>
+              <p>
+                Notion's export documentation warns that reuploading an exported workspace does not instantly
+                recreate the workspace [<a href="#ref-notion-export">8</a>]. Its API also limits what a single
+                response reveals. Relation values may need property-item pagination, and missing access to a
+                related database can make a relation appear empty [<a href="#ref-notion-properties">9</a>].
+                The migration must account for these limits before translation starts. An empty response, a
+                complete empty relation, and an unreadable relation are different observations.
+              </p>
+              <p>
+                Consider two customer records named Acme and a task that refers to the second one. Copying the
+                string Acme cannot establish that the relation still identifies the intended customer. Now
+                consider an estimate of 3 and a formula that returns twice the estimate. Copying 6 preserves
+                the current display but does not establish that an edit to 7 will produce 14. A migration
+                report should distinguish these cases without asking its own translator to supply the expected
+                answers.
+              </p>
+              <p>
+                Uncede addresses this problem for a selected Notion-to-Grist route. It retains original source
+                responses, freezes a finite inventory of obligations, and treats the migration output as an
+                unevaluated candidate. The checker has its own source interpretation, numeric comparison, and
+                destination reads. It can run as a separate executable built without the capture or migration
+                crates. The checker reports missing evidence and retains the complete obligation inventory.
+              </p>
+              <p>
+                Like translation validation, the design checks each result instead of requiring a proof of the
+                complete translator [<a href="#ref-pnueli1998">1</a>, <a href="#ref-necula2000">2</a>]. Its
+                guarantee is narrower than a semantic equivalence proof. It compares admitted observations for
+                declared queries and edit sequences under explicit assumptions about the source, destination,
+                and execution interval.
+              </p>
+              <h4>Contributions</h4>
+              <ul>
+                <li>
+                  A checker that independently regenerates a finite behavior contract from retained source
+                  responses for a declared profile and validated inputs, then rejects a supplied contract
+                  inconsistent with that inventory.
+                </li>
+                <li>
+                  Separate checks for identity correspondence, typed values, native references, formula
+                  metadata, and finite edit traces, with explicit unresolved findings when the evidence is
+                  insufficient.
+                </li>
+                <li>
+                  A write protocol that records exact request intent before HTTP, reconciles native state and
+                  history after interruption, and stops on ambiguous document creation or conflicting edits.
+                </li>
+                <li>
+                  A snapshot-bound evaluation of native fault controls, independent checker builds, portable
+                  restoration, and complete-route optimization, including negative and inconclusive results.
+                </li>
+              </ul>
+            </section>
+
+            <section id="model">
+              <h3>Scope and behavioral model</h3>
+              <h4 id="route">The supported route</h4>
+              <p>
+                The default behavior profile supports plain title and rich-text values, numbers, checkboxes,
+                relations with at most one observed target, and the formula fragment
+                <code>prop("Number property") * 2</code>. Every captured operand for that fragment must be an
+                integer in the signed 32-bit domain. Doubling any value in this domain produces a result
+                exactly representable in binary64. This arithmetic fact avoids a tolerance policy for the
+                fragment; it does not establish agreement for arbitrary formulas or missing values.
+              </p>
+              <p>
+                An explicit newer profile adds native reference lists with at most 100 distinct captured
+                targets per field. Nonempty lists require an acyclic table dependency graph for insertion. The
+                existence of that implementation is separate from the completed default-profile native
+                experiments reported here.
+              </p>
+              <p>
+                General formulas, page bodies, full rich-text formatting, and unrestricted sharing
+                reconstruction are outside the evaluated route. An explicit materialization option can retain
+                an unsupported formula's observed result and records that disposition without a recalculation
+                claim. A required unsupported field otherwise blocks migration before destination writes [<a
+                  href="#ref-uncede-artifact"
+                  >10</a
+                >].
+              </p>
+              <h4 id="contract">A contract over retained evidence</h4>
+              <p>
+                Let <var>E</var> be a retained capture, including its original response bodies, selected
+                identities, observation interval, interface version, and known limits. Let <var>p</var> be the
+                declared behavior profile and <var>u</var> the validated edit inputs. The checker constructs
+              </p>
+              <div class="equation" id="equation-1">
+                <span><var>C</var> = Freeze(<var>E</var>, <var>p</var>, <var>u</var>),</span>
+                <span><var>C</var> = (<var>O</var>, <var>R</var>, <var>I</var>),</span> <small>(1)</small>
+              </div>
+              <p>
+                where <var>O</var> is a finite obligation set, <var>R</var> ⊆ <var>O</var> is its required
+                subset, and <var>I</var> is the associated inventory. An obligation describes a snapshot
+                query, a capability requirement, or a finite edit-and-query sequence. It also specifies the
+                evidence needed for its result. This is a descriptive model of the implementation, not a
+                formal semantics of either vendor.
+              </p>
+              <p>
+                For an admitted evaluation of candidate manifest <var>M</var> and destination observations
+                <var>D</var><sub>[t₀,t₁]</sub>, checking produces one finding per obligation,
+              </p>
+              <div class="equation" id="equation-2">
+                <span><var>F</var>(<var>o</var>) ∈ {Matched, Changed, Unresolved},</span>
+                <span><var>o</var> ∈ <var>O</var>.</span> <small>(2)</small>
+              </div>
+              <p>
+                A matched finding means that the admitted comparison agrees. A changed finding records a
+                supported mismatch. An unresolved finding records insufficient, inapplicable, inconsistent, or
+                unavailable evidence. The checker admits the overall result
+              </p>
+              <div class="equation" id="equation-3">
+                <span><var>V</var> = Checked</span> ⇔
+                <span>∀ <var>o</var> ∈ <var>R</var>, <var>F</var>(<var>o</var>) = Matched.</span>
+                <small>(3)</small>
+              </div>
+              <p>
+                Otherwise it returns Partial. Invalid artifacts or operational failures can instead stop
+                evaluation with an error before a verdict. Optional obligations remain in the report. In
+                particular, source-sharing equivalence is optional and currently unresolved, so Checked does
+                not mean that every obligation matched.
+              </p>
+              <p>
+                The checker first regenerates <var>C</var> and compares its exact serialization with the
+                supplied contract. It then requires the candidate to bind the same capture and contract
+                digests. Findings must cover every obligation identifier exactly once. For the declared
+                profile and validated inputs, removing an obligation, changing a required flag, or altering an
+                edit inconsistently with the regenerated contract fails admission. The profile and inputs are
+                explicit parts of the claim. A fresh evaluation recomputes findings and the verdict. Loading a
+                saved report restores historical labels and does not recheck the destination.
+              </p>
+              <h4 id="edits">Snapshot values and edit behavior</h4>
+              <p>
+                A snapshot comparison can establish agreement at an observation point. An edit trace tests the
+                response to declared changes. Given a declared sequence <var>a</var>₁, <var>q</var>₁, …,
+                <var>a</var><sub>k</sub>, <var>q</var><sub>k</sub>, the checker requires applicable
+                source-native evidence for those exact edits and queries, bound to the same capture and
+                obligation. A separately authorized disposable destination copy executes the sequence.
+                Matching results establish agreement only for the admitted steps and observations.
+              </p>
+              <p>
+                A destination-only probe remains useful when source evidence is missing. It can reveal a
+                broken formula or reference, but it cannot supply the missing source answer. The checker
+                retains the destination observations and restoration receipts and leaves the obligation
+                unresolved. Source trace artifacts grant no authority to edit the source.
+              </p>
+            </section>
+
+            <section id="architecture">
+              <h3>Architecture and independent checking</h3>
+              <figure class="diagram" id="diagram">
+                <div id="architecture-map">
+                  <p>
+                    Selected Notion responses → Capture and evidence store → Deterministic migration → Native
+                    Grist candidate.
+                  </p>
+                  <p>
+                    Capture and evidence store → Independent contract freeze. Independent evaluation reads
+                    that contract, the original evidence and the Grist candidate → Complete findings and
+                    evidence.
+                  </p>
+                </div>
+                <figcaption>
+                  Figure 1. The migration proposes a destination. Checking reads retained source evidence and
+                  actual destination state through separate implementations. The checker uses the original
+                  observations for its expected answers. A contract is frozen before candidate execution and
+                  regenerated during checking.
+                </figcaption>
+              </figure>
+              <p>
+                Uncede consists of five Rust crates. Capture owns source traversal and observation provenance.
+                Migration owns direct translation, row allocation, native writes, and recovery. Checking owns
+                interpretation and findings. The artifact crate supplies shared envelopes, digests, and
+                byte-level persistence, while the CLI connects the operations.
+                <a href="#diagram">Figure 1</a> shows the data dependencies.
+              </p>
+              <p>
+                The checker does not depend on capture or migration and imports neither their source decoder
+                nor their formula lowering. Migration returns an unevaluated candidate. The checking operation
+                computes the fresh verdict through its own interpretation and observations. Plans also bind
+                deterministic row allocation and the exact compiler executable. Loading a plan reconstructs it
+                from the original evidence and rejects a different stored program or compiler identity.
+              </p>
+              <p>
+                This separation duplicates some interpretation by design. It can expose a translator error
+                that a shared normalization would repeat in the checker. It cannot eliminate common errors in
+                the contract, collector, vendor interpretation, or dependencies. The separate checker build
+                demonstrates its source and dependency boundary. It does not establish security against a
+                hostile toolchain.
+              </p>
+              <h4 id="identity">Identity is a checked correspondence</h4>
+              <p>
+                The candidate's source-to-destination mapping is a claim. Checking tests uniqueness, complete
+                captured and actual row coverage, property mappings, typed values, target-table metadata, and
+                native reference row identities. Relations resolve by source identity rather than display
+                text. Different destination row orders therefore need not change the source correspondence.
+              </p>
+              <p>
+                In the Acme example, the two customer identities must remain distinct, and the task's
+                reference must identify the mapped second customer. A text column that spells Acme cannot
+                satisfy the native reference metadata requirement. When a matching disposable copy is
+                authorized, a rename probe can also record the behavioral difference between stored text and a
+                live reference. Observationally indistinguishable source records remain a limit of the
+                available evidence; copied labels do not authenticate an unseen identity history.
+              </p>
+              <a class="experiment-link" href="#reference">Try the Acme reference check</a>
+              <h4 id="formula">Formula checks use separate obligations</h4>
+              <p>
+                The checker compares a formula's current typed value and its native formula metadata
+                separately. A stored scalar 6 can match the first comparison and fail the second. A native
+                formula that always returns 6 can satisfy formula metadata while failing an edit trace. For
+                the reviewed doubling fragment, frozen edits include 7, −7, 0, and the signed 32-bit
+                endpoints, with a query after each edit. A successful edit comparison also requires applicable
+                native source traces, not just the expected mathematical result.
+              </p>
+              <p>
+                Missing, null, or out-of-domain captured operands do not inherit the fragment's evidence.
+                Explicitly materialized values keep unresolved edit obligations. This prevents a snapshot
+                match from becoming an unsupported recalculation claim.
+              </p>
+              <p>
+                Numeric comparison retains JSON number lexemes and compares exact decimal values without first
+                converting them to binary64. Thus 14 and 14.0 can agree while adjacent large integers remain
+                distinct. Contract admission has a different purpose and requires exact serialized bytes. For
+                example, replacing a nested frozen input −0.0 with 0.0 can preserve its scalar numeric value
+                while changing the bound artifact. The implementation applies these two comparison rules
+                separately.
+              </p>
+              <a class="experiment-link" href="#demo">Try the formula check</a>
+              <h4 id="evidence">Evidence and observation intervals</h4>
+              <p>
+                The object store addresses bytes with SHA-256 and verifies their digest on reads. To publish
+                an object, the store writes and synchronizes a private temporary file, links it into its final
+                location without overwriting, and synchronizes the directory. Existing objects are reverified.
+                Hashes identify retained bytes. They do not authenticate a vendor response or establish that
+                its interpretation is correct.
+              </p>
+              <p>
+                Captures retain scope, response bodies, pagination receipts, times, interface versions,
+                assumptions, and limits. Credential-bearing headers are rejected. Synthetic and native origins
+                remain distinct. Completing the bounded enumeration does not establish an atomic workspace
+                snapshot.
+              </p>
+              <p>
+                Destination checking observes native document state and effective access before and after its
+                read interval. Missing access data or detected changes prevent the corresponding required
+                checks from matching. Ordinary checking performs reads. Edit probes require a separately named
+                existing copy, owner-restricted access, matching initial data and schema, and fresh state
+                checks before writes. The checker restores the copy and retains the results. It does not
+                target the user's candidate for probe edits.
+              </p>
+            </section>
+
+            <section id="recovery">
+              <h3>Recoverable migration and portable state</h3>
+              <p>
+                A local transaction cannot atomically include a remote HTTP effect. Application-managed
+                identities and durable state are relevant to retry behavior [<a href="#ref-helland2007">3</a
+                >]. Uncede records intent and reconciles observations instead of inferring success from a
+                timeout. A file lock permits one writer per run. Its SQLite journal uses write-ahead logging
+                and full synchronization.
+              </p>
+              <h4 id="batches">Ordered native batches</h4>
+              <p>
+                Before transmission, a journal transaction records the ordered effects, desired row
+                identities, observed destination state, and exact request digest. One prepared buffer supplies
+                both that digest and the HTTP body. Serialized bundles have a 1 MiB request limit. Row
+                operations also obey the 10,000-row limit. Batching does not change the evidence needed to
+                complete an effect.
+              </p>
+              <p>
+                When a response arrives, the journal retains the receipt and checks the resulting native state
+                and history. One transaction completes all members of an admitted batch. On restart, an
+                unchanged state without a received receipt permits retrying the exact recorded request.
+                Recovery can reconcile a complete matching transition without repeating the write. Partial
+                effects, inconsistent receipts, or unrelated changes stop recovery. Conditional reference
+                updates use previously observed fields as predicates so that a racing owner edit does not
+                match the intended update.
+              </p>
+              <h4 id="creation">Creation has a different ambiguity</h4>
+              <p>
+                Document creation and backup import do not have a server idempotency key. Recovery therefore
+                does not repeat a pending request without resolving its outcome. After a lost creation
+                response, adoption requires positive observations of the alias, run marker, scope, owner
+                access, primary identity when known, pristine initial state, and native history.
+              </p>
+              <p>
+                This procedure assumes exclusive destination control. An owner must not copy the run marker
+                and reassign the alias to a pristine replacement. Permission checks cannot prove that premise.
+                If identity evidence is missing or conflicting, recovery stops without another creation
+                request. An ambiguous backup import without a durable authoritative document identifier also
+                stops. These choices stop retries when the outcome is uncertain. They do not implement a
+                distributed transaction or guarantee exactly-once execution.
+              </p>
+              <h4 id="backup">A native document plus its evidence</h4>
+              <p>
+                Backup retains a native <code>.grist</code> document and the evidence graph bound by its
+                manifest. The file must pass SQLite structural checks and contain Grist metadata. Backup
+                publication refuses to overwrite an existing file. Those file checks do not establish
+                behavioral preservation.
+              </p>
+              <p>
+                Restoration imports the backup into a new isolated document, copies its evidence to a new
+                local run, and creates a fresh journal. It needs destination access, but neither Notion nor an
+                inference service. The restored document still needs checking. Later owner edits can
+                legitimately differ from the historical capture, so an import receipt is not a new
+                preservation verdict.
+              </p>
+            </section>
+
+            <section id="evaluation">
+              <h3>Evaluation</h3>
+              <p>
+                The evaluation covers current implementation checks, retained-source behavior controls,
+                synthetic-source native experiments, and earlier performance measurements. The source and
+                executable identities differ across these groups.
+                <a href="#verification">Table 1</a> summarizes the current local release12 checks. The
+                evidence ledger supplied with this paper binds each result to a source record and digest [<a
+                  href="#ref-uncede-artifact"
+                  >10</a
+                >].
+              </p>
+              <figure class="study-table" id="verification">
+                <table aria-label="Local release12 verification">
+                  <thead>
+                    <tr>
+                      <th scope="col">Check group</th>
+                      <th scope="col">Passed</th>
+                      <th scope="col">Scope</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Rust workspace tests</th>
+                      <td data-label="Passed">211</td>
+                      <td data-label="Scope">Rust 1.89.0, zero failures</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Benchmark Python tests</th>
+                      <td data-label="Passed">180</td>
+                      <td data-label="Scope">Benchmark protocol and controls</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Tool Python tests</th>
+                      <td data-label="Passed">22</td>
+                      <td data-label="Scope">Operational and verification tools</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Native integration assertions</th>
+                      <td data-label="Passed">112</td>
+                      <td data-label="Scope">Synthetic source, 11 Grist documents</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Retained-source control assertions</th>
+                      <td data-label="Passed">74</td>
+                      <td data-label="Scope">Five cases, 10 Grist documents</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Offline restore assertions</th>
+                      <td data-label="Passed">35</td>
+                      <td data-label="Scope">Synthetic source, worker/CLI IP denial</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Restore after restart assertions</th>
+                      <td data-label="Passed">35</td>
+                      <td data-label="Scope">Real managed backend restart</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <figcaption>
+                  Table 1. Local release12 verification. Test and assertion totals have different denominators
+                  and are not added into a behavioral coverage score. Formatting, strict all-target Clippy,
+                  and package checks also passed. Retained source traces are historical observations, not new
+                  live Notion requests.
+                </figcaption>
+              </figure>
+              <h4 id="independent-checker">Independent build and failure controls</h4>
+              <p>
+                The standalone checker built with Rust 1.89.0 from 24 copied files in the artifact and
+                checking crates and 154 locked dependency packages. It used a minimal workspace and separate
+                compiled target. The packaged CLI and strict all-target Clippy checks used Rust 1.99.1. The
+                complete workspace test suite also passed on the declared minimum Rust 1.89.0. The local
+                archive passed checksum verification after extraction and a fixture import, inspection, and
+                assessment workflow.
+              </p>
+              <p>
+                The current native integration passed 112 assertions over 11 fresh documents. It covered
+                native backup and restoration, lost responses, owner edits during writes, and creation
+                recovery. The retained-source suite passed 74 assertions across healthy, wrong-reference,
+                frozen-formula, plus-three-formula, and display-text-reference cases. The CLI and standalone
+                checker agreed. These controls used the supplied subset of native source traces. No fresh live
+                Notion request was made for release12.
+              </p>
+              <figure class="study-table" id="controls">
+                <div id="case-experiment"></div>
+                <details open>
+                  <summary>All five cases</summary>
+                  <table aria-label="Retained-source controls">
+                    <thead>
+                      <tr>
+                        <th scope="col">Native source control</th>
+                        <th scope="col">Matched</th>
+                        <th scope="col">Changed</th>
+                        <th scope="col">Unresolved</th>
+                        <th scope="col">Verdict</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <th scope="row">Healthy reconstruction</th>
+                        <td data-label="Matched">22</td>
+                        <td data-label="Changed">0</td>
+                        <td data-label="Unresolved">2</td>
+                        <td data-label="Verdict">Checked</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">Wrong reference target</th>
+                        <td data-label="Matched">17</td>
+                        <td data-label="Changed">2</td>
+                        <td data-label="Unresolved">5</td>
+                        <td data-label="Verdict">Partial</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">Constant native formula</th>
+                        <td data-label="Matched">21</td>
+                        <td data-label="Changed">1</td>
+                        <td data-label="Unresolved">2</td>
+                        <td data-label="Verdict">Partial</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">Input plus three formula</th>
+                        <td data-label="Matched">21</td>
+                        <td data-label="Changed">1</td>
+                        <td data-label="Unresolved">2</td>
+                        <td data-label="Verdict">Partial</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">Display-text reference</th>
+                        <td data-label="Matched">17</td>
+                        <td data-label="Changed">4</td>
+                        <td data-label="Unresolved">3</td>
+                        <td data-label="Verdict">Partial</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </details>
+                <figcaption>
+                  Table 2. Findings in five retained-source controls, each with 24 obligations. The CLI and
+                  independent checker agree on every status. The healthy case matches all 22 required
+                  obligations while two optional obligations remain unresolved. The constant-formula and
+                  plus-three controls retain the initial values and native formula metadata but change the
+                  edit finding. Display-text reference has no probe grant in this structural-only control.
+                </figcaption>
+              </figure>
+              <p>
+                <a href="#controls">Table 2</a> shows why snapshots and edit traces are separate obligations.
+                Both deliberately wrong formula programs can agree at the initial input. Their edit findings
+                change when the operand changes. The wrong-reference control also leaves some dependent edits
+                unresolved because the initial correspondence cannot be admitted. Such findings do not count
+                as demonstrated edit mismatches.
+              </p>
+              <p>
+                An earlier optimization control ran seven contract or source mutations through both physical
+                checkers, for 14 executions. Both rejected the changes identically. The mutations included
+                nested zero representations, removed obligations, a required flag, inventory and input
+                changes, and corrupted source bytes. This is evidence for these rejection paths, not a proof
+                against every possible malformed artifact.
+              </p>
+              <p>
+                A separate native retry control dropped a request before the destination applied it. The
+                interrupted run and restart sent identical 8,856-byte bodies, with the same digest as the
+                committed journal intent. The document completed at head 3 from initial head 1 across two
+                batches, all 460 audited fields matched, and resuming the completed run sent no apply request.
+                This test dropped the request before it took effect. The lost-response controls separately
+                exercise effects already performed.
+              </p>
+              <p>
+                A close-failure control let both checker executions finish, then injected HTTP 500 only on
+                document close. The harness retained and rejected the failed trial. It did not rerun the route
+                to obtain a passing result. A later real close succeeded outside the control.
+              </p>
+              <h4 id="restoration">Restoration after a real process restart</h4>
+              <p>
+                Offline restoration passed 35 assertions. A second run passed 35 assertions after the managed
+                Grist process exited and restarted. The old listener refused connections, and all nine
+                observed native paths agreed after restart.
+              </p>
+              <p>
+                The worker and CLI ran with IP network denial, and an external TCP connection was blocked. The
+                native Grist host and lifecycle controller remained outside that namespace. The experiment
+                therefore demonstrates restoration without worker access to an external source or inference
+                service. It does not establish network isolation of the complete deployment. Both recovery
+                inputs were synthetic, so these runs do not establish native source equivalence.
+              </p>
+              <h4 id="workload">Complete-route optimization method</h4>
+              <p>
+                The performance campaign used 10,000 Tasks and 2,000 Customers, a synthetic source, and a real
+                Grist destination. Each trial used a fresh local run and document. One excluded profiling pair
+                preceded five alternating measured pairs in each comparison. The host was an Intel Core
+                i7-13620H with 16 logical CPUs and about 16 GB RAM, running Arch Linux. The destination was
+                pinned Grist 1.7.23. The CLI used CPUs 2 and 3; native processes used CPUs 4 through 11.
+                Caches were shared, warm, and uncontrolled.
+              </p>
+              <p>
+                Timing covered fixture import, assessment, migration with embedded checking, and controller
+                verification and report work. Input generation, the all-row audit, the separate standalone
+                checker, and document close were outside timing. Backup and restoration were not timed. CLI
+                CPU is the sum of child CPU time for the timed commands. It excludes the server and other
+                deployment processes.
+              </p>
+              <p>
+                The root-filesystem and tmpfs-store results are reported separately. In the latter, local
+                captures and run stores used tmpfs while native document files stayed on disk. Raw evidence
+                was copied and hash-checked after timing. Variable host load, memory pressure, and nearly full
+                swap limit generalization. Five pairs do not support a broad latency claim.
+              </p>
+              <p>
+                Across the root, tmpfs, and writer-ablation campaigns, all 36 retained trials passed,
+                including six excluded profile trials. Every trial inserted 12,000 rows, audited 46,000
+                fields, and retained the same full finding and table fingerprints. Both checkers returned
+                Partial with 68,005 matched and 30,002 unresolved findings. Synthetic input does not supply
+                the missing native source edit evidence. The inventory remained at 98,007 obligations
+                throughout the comparison.
+              </p>
+              <h4 id="performance">CPU, elapsed time, and allocation results</h4>
+              <figure class="study-table" id="medians">
+                <table aria-label="Measured timing medians">
+                  <thead>
+                    <tr>
+                      <th scope="col">Setup</th>
+                      <th scope="col">Median time</th>
+                      <th scope="col">Baseline (ms)</th>
+                      <th scope="col">Optimized (ms)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Root filesystem</th>
+                      <td data-label="Median time">Elapsed</td>
+                      <td data-label="Baseline (ms)">6346.3</td>
+                      <td data-label="Optimized (ms)">6415.3</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Root filesystem</th>
+                      <td data-label="Median time">CLI CPU</td>
+                      <td data-label="Baseline (ms)">2713.0</td>
+                      <td data-label="Optimized (ms)">2581.9</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Tmpfs stores</th>
+                      <td data-label="Median time">Elapsed</td>
+                      <td data-label="Baseline (ms)">5491.9</td>
+                      <td data-label="Optimized (ms)">5439.2</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Tmpfs stores</th>
+                      <td data-label="Median time">CLI CPU</td>
+                      <td data-label="Baseline (ms)">3053.7</td>
+                      <td data-label="Optimized (ms)">2980.3</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <figcaption>
+                  Table 3. Five measured alternating pairs per setup on the earlier optimization snapshot.
+                  Median CLI CPU decreased by 4.8% and 2.4%. Elapsed medians changed by +1.1% and −1.0%; these
+                  results do not establish an elapsed-time improvement.
+                </figcaption>
+              </figure>
+              <p>
+                <a href="#medians">Table 3</a> reports separate medians. <a href="#timing">Figure 2</a> shows
+                every measured pair. Root elapsed times varied between 5.07 and 7.38 seconds across the two
+                builds. The elapsed median increased in one setup and decreased in the other. The lower CLI
+                CPU medians are an observation for this workload, not an attribution to individual functions
+                or a statement of statistical significance.
+              </p>
+              <figure class="plot" id="timing">
+                <div id="timing-experiment">
+                  <a href="./uncede_paper.pdf#page=8">See all measured pairs in Figure 2 of the PDF</a>
+                </div>
+                <figcaption>
+                  Figure 2. All five measured pairs in each storage setup. The chart shows the baseline and
+                  optimized runs together. Elapsed and CLI CPU times use separate scales. CLI CPU medians
+                  decreased, while elapsed-time improvement remains unestablished. These are earlier
+                  optimization executables, not the later release12 binaries.
+                </figcaption>
+              </figure>
+              <p>
+                The changes reused assessment contract bytes through ordinary verified object-store
+                publication, constructed lowered rows in source order, reused validated source bodies, moved
+                records instead of cloning them, borrowed cell identities, and avoided numeric normalization
+                for identical lexemes. The exact-contract comparison streams the independently frozen
+                serialization against one retained buffer. Native apply uses the exact journal-bound byte
+                buffer. These changes retain integrity hashes, durable checks, request bounds, and evidence
+                requirements.
+              </p>
+              <p>
+                An excluded compiled allocation diagnostic recorded requested bytes, including reallocation
+                requests, for one run per build. Route totals fell from 2,463,327,504 to 2,051,318,055 bytes,
+                or 16.7%. Standalone checker totals fell from 1,200,532,700 to 903,447,326 bytes, or 24.7%.
+                These totals measure allocation requests, not live memory, object sizes, or per-function CPU
+                cost. They were excluded from speed comparisons.
+              </p>
+              <p>
+                A five-pair ablation compared the streaming contract comparison with the original two-buffer
+                variant. Streaming had a 5399.8 ms elapsed median and 2928.2 ms CLI CPU median; the two-buffer
+                variant had 5498.5 and 3027.8 ms. One pair reversed the direction. These results supported
+                retaining the streaming variant for this campaign. They do not establish that it is generally
+                the fastest implementation.
+              </p>
+              <h4 id="benchmark-controls">Rejected designs and benchmark controls</h4>
+              <p>
+                Structural equality was rejected for contract admission because equal scalar numbers can
+                serialize differently, including signed zero. A proposed publication API that accepted a
+                digest without binding it to the supplied bytes was also rejected. The measured implementation
+                includes neither proposal.
+              </p>
+              <p>
+                The benchmark itself needed stronger admission rules. An exit code of 2 alone could admit
+                changed findings, and incomplete audits or missing evidence could reach a measured summary.
+                The adopted controls check both checker outputs, exact audit correspondence and types, report
+                and command digests, journal and HTTP evidence, and failed close. These checks address the
+                demonstrated admission failures in the retained campaign. They do not cover every possible
+                benchmark failure.
+              </p>
+              <p>
+                An older visible development corpus recorded 39 cases and 92 assertions, with no
+                native-qualified cases. All systems remained hybrid, and only Uncede received the retained
+                source traces. Baselines without preservation reports had unavailable report metrics. Those
+                results do not establish a comparative accuracy ranking, silent loss, or held-out
+                generalization. This paper therefore does not compare their aggregate scores.
+              </p>
+            </section>
+
+            <section id="related">
+              <h3>Related work</h3>
+              <p>
+                Translation validation checks an individual translation result rather than trusting the
+                translator as a whole [<a href="#ref-pnueli1998">1</a>, <a href="#ref-necula2000">2</a>].
+                Uncede applies that separation to application migration, but finite observations and admitted
+                traces replace a proof over a complete program semantics. A checked contract therefore
+                establishes agreement only within its stated scope.
+              </p>
+              <p>
+                Application-managed message processing uses durable identities and remembered state to handle
+                retries outside a global transaction [<a href="#ref-helland2007">3</a>]. Uncede records local
+                intent and reconciles native identity and state. Its refusal to guess after ambiguous creation
+                is specific to the evidence available from the destination. A SQLite transaction does not
+                extend across the service boundary.
+              </p>
+              <p>
+                Bidirectional transformations study consistency between related representations and laws for
+                propagating updates [<a href="#ref-foster2007">4</a>]. Uncede does not provide a general
+                bidirectional lens. It makes a one-way reconstruction, then checks selected observations and
+                edits with separate source and destination interpretations. Unsupported required fields can
+                block migration, and missing behavior evidence remains unresolved.
+              </p>
+              <p>
+                Differential testing compares implementations on the same inputs and has exposed compiler
+                defects at scale [<a href="#ref-yang2011">5</a>]. The independent checker similarly avoids
+                sharing the translator's semantic evaluator. Its native source traces also constrain expected
+                behavior when two implementations could otherwise share a misconception. Retained trace
+                provenance and interpretation remain trusted.
+              </p>
+              <p>
+                End-to-end arguments place application-specific correctness checks at the endpoints that
+                possess the relevant knowledge [<a href="#ref-saltzer1984">6</a>]. A successful HTTP request
+                or database import cannot establish the reference and formula behavior that Uncede checks.
+                Content-addressed archival systems such as Venti identify blocks by their contents [<a
+                  href="#ref-quinlan2002"
+                  >7</a
+                >]. Uncede uses that mechanism to bind evidence bytes, while keeping byte identity separate
+                from observation truth.
+              </p>
+            </section>
+
+            <section id="limits">
+              <h3>Limits and reproducibility</h3>
+              <p>
+                A finite set of successful reads and edits does not establish unrestricted future equivalence.
+                Source observations are bounded by access and time, and capture is not atomic. Sharing
+                equivalence remains unresolved. Current native controls reuse a supplied source subset; they
+                do not establish current live Notion behavior or general compatibility.
+              </p>
+              <p>
+                The checker's independence has limits. Contracts, collectors, trace admission, vendor
+                interpreters, dependencies, the local host, and destination administrators remain trusted. The
+                translator and checker can make the same semantic error. A stable pair of state observations
+                can miss unobserved intermediate activity. Creation recovery depends on exclusive destination
+                control. The public report type supports deserialization of its stored verdict. It is a
+                historical data container, not an authenticity token or a substitute for fresh evaluation.
+              </p>
+              <p>
+                The native destination fixture ran trusted formulas with its Python sandbox disabled. These
+                experiments do not establish production sandbox security. Worker IP denial also does not
+                isolate the host-native server. Test totals establish the executed assertions, not a numerical
+                estimate of real-world preservation coverage.
+              </p>
+              <p>
+                The performance results concern one host, one generated workload, small paired campaigns, and
+                earlier immutable binaries. No external reproduction, user study, held-out workspace campaign,
+                or market ranking is established. Surrogate worker timings and estimated serialization savings
+                are excluded from the reported measurements.
+              </p>
+              <p>
+                The public source repository is
+                <a href="https://github.com/qvost/uncede">https://github.com/qvost/uncede</a>. The evaluated
+                release12 tree was dirty and uncommitted, so its source map and executable digests identify it
+                more precisely than a Git commit alone. The local bundle was not published. Raw retained
+                source observations and operational receipts remain local. A clean clone cannot reproduce
+                those historical native checks from digests alone.
+              </p>
+              <p>
+                The paper's companion evidence ledger records the exact sources for its claims and the
+                per-pair plotting data. <a href="#appendix">Appendix A</a> lists snapshot identities and a
+                bounded reproduction procedure. Independent reproduction of the reported native-source
+                findings requires the admitted source evidence or a new authorized source collection, not a
+                replacement synthetic fixture.
+              </p>
+            </section>
+
+            <section id="conclusion">
+              <h3>Conclusion</h3>
+              <p>
+                Uncede separates producing a migrated document from establishing what it preserves. Its
+                checker regenerates a complete finite contract, validates proposed identities, and retains
+                missing evidence as unresolved. Its journal records exact native request intent and reconciles
+                interrupted effects under explicit control assumptions. Native controls and an independent
+                checker build support these mechanisms within the tested route. The large synthetic workload
+                remains partial despite complete field audits, and the optimization campaign supports lower
+                CPU medians and allocation requests without an established elapsed-time gain. Broader claims
+                require fresh native source evidence, held-out workspaces, and external reproduction.
+              </p>
+            </section>
+
+            <section id="references">
+              <h3>References</h3>
+              <ol>
+                <li id="ref-pnueli1998">
+                  Amir Pnueli, Michael Siegel, and Eli Singerman. Translation validation. In
+                  <em>Tools and Algorithms for the Construction and Analysis of Systems</em>, 1998.
+                  <a href="https://doi.org/10.1007/BFb0054170">https://doi.org/10.1007/BFb0054170</a>.
+                </li>
+                <li id="ref-necula2000">
+                  George C. Necula. Translation validation for an optimizing compiler. In
+                  <em>ACM SIGPLAN Conference on Programming Language Design and Implementation</em>, 2000.
+                  <a href="https://doi.org/10.1145/349299.349314">https://doi.org/10.1145/349299.349314</a>.
+                </li>
+                <li id="ref-helland2007">
+                  Pat Helland. Life beyond distributed transactions: An apostate's opinion. In
+                  <em>Conference on Innovative Data Systems Research</em>, 2007.
+                  <a href="https://www.cidrdb.org/cidr2007/papers/cidr07p15.pdf"
+                    >https://www.cidrdb.org/cidr2007/papers/cidr07p15.pdf</a
+                  >.
+                </li>
+                <li id="ref-foster2007">
+                  J. Nathan Foster, Michael B. Greenwald, Jonathan T. Moore, Benjamin C. Pierce, and Alan
+                  Schmitt. Combinators for bidirectional tree transformations: A linguistic approach to the
+                  view-update problem. <em>ACM Transactions on Programming Languages and Systems</em>, 29(3),
+                  article 17, 2007.
+                  <a href="https://doi.org/10.1145/1232420.1232424">https://doi.org/10.1145/1232420.1232424</a
+                  >.
+                </li>
+                <li id="ref-yang2011">
+                  Xuejun Yang, Yang Chen, Eric Eide, and John Regehr. Finding and understanding bugs in C
+                  compilers. In
+                  <em>ACM SIGPLAN Conference on Programming Language Design and Implementation</em>, 2011.
+                  <a href="https://doi.org/10.1145/1993498.1993532">https://doi.org/10.1145/1993498.1993532</a
+                  >.
+                </li>
+                <li id="ref-saltzer1984">
+                  Jerome H. Saltzer, David P. Reed, and David D. Clark. End-to-end arguments in system design.
+                  <em>ACM Transactions on Computer Systems</em>, 2(4):277-288, 1984.
+                  <a href="https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf"
+                    >https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf</a
+                  >.
+                </li>
+                <li id="ref-quinlan2002">
+                  Sean Quinlan and Sean Dorward. Venti: A new approach to archival storage. In
+                  <em>USENIX Conference on File and Storage Technologies</em>, 2002.
+                  <a href="https://www.usenix.org/legacy/events/fast02/quinlan.html"
+                    >https://www.usenix.org/legacy/events/fast02/quinlan.html</a
+                  >.
+                </li>
+                <li id="ref-notion-export">
+                  Notion. Export your content. Product documentation. Accessed December 12, 2026.
+                  <a href="https://www.notion.com/help/export-your-content"
+                    >https://www.notion.com/help/export-your-content</a
+                  >.
+                </li>
+                <li id="ref-notion-properties">
+                  Notion. Page property values. API reference. Accessed December 12, 2026.
+                  <a href="https://developers.notion.com/reference/page-property-values"
+                    >https://developers.notion.com/reference/page-property-values</a
+                  >.
+                </li>
+                <li id="ref-uncede-artifact">
+                  Siddid Pandey. Uncede implementation and local experimental records. Shaligram Labs,
+                  December 2026. Repository:
+                  <a href="https://github.com/qvost/uncede">https://github.com/qvost/uncede</a>. Local
+                  release12 verification and earlier optimization campaign, identified separately in
+                  <a href="#appendix">Appendix A</a>. Unpublished local evidence accompanies this paper.
+                </li>
+              </ol>
+            </section>
+
+            <section id="appendix">
+              <h3>Artifact identity and reproduction</h3>
+              <p>
+                The SHA-256 values below identify separate objects. The source-map digest hashes a manifest of
+                file identities, not a Git commit or the compiled executable. Full digests remain in the
+                companion ledger.
+              </p>
+              <figure class="study-table" id="artifacts">
+                <table aria-label="Snapshot and artifact identities">
+                  <thead>
+                    <tr>
+                      <th scope="col">Object</th>
+                      <th scope="col">SHA-256 prefix, 16 hexadecimal characters</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Current release12 source map</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>39e995873f14e757</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Current packaged CLI</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>601cc0873317c8f3</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Current independent checker</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>0fb9c4ef97a8c826</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Current local archive</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>04be4701c3951138</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Earlier optimized source map</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>9de33822551e7ef9</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Earlier optimized CLI</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>995cfb20f48699ff</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Earlier optimized checker</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>8cc9d96b4fd27803</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Earlier baseline CLI</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>bfb03f4019c0509e</code>
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Earlier baseline checker</th>
+                      <td data-label="SHA-256 prefix, 16 hexadecimal characters">
+                        <code>c6d66c7d737dd289</code>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+                <figcaption>
+                  Table 4. Snapshot and artifact identities. Prefixes are for reading; the companion ledger
+                  retains complete digests. The performance tables and figure concern the earlier binaries.
+                </figcaption>
+              </figure>
+              <p>
+                The retained root comparison has a provenance discrepancy. Its generic harness field
+                identifies the shared baseline route module. The campaign setup binds the private module
+                actually executed. Both records are preserved. Offline admission uses the setup, command
+                receipts, raw reports, journal, HTTP accounting, and exact result and audit hashes. It does
+                not rewrite historical receipts or infer evidence from missing compacted files.
+              </p>
+              <p>
+                Record the source map, compiler, lockfile, executable and input digests, and pinned
+                destination deployment. Build with locked dependencies and separately build the checker from
+                artifact and checking sources. Use the same CLI executable for assessment and migration.
+              </p>
+              <p>
+                Native execution requires an authorized owner-only disposable workspace and observed access
+                checks. Run embedded and standalone checking and the full native audit. Preserve exit codes,
+                reports, raw evidence, and state and request receipts. Exit code 2 alone cannot admit a trial;
+                its exact allowed partial findings must also agree.
+              </p>
+              <p>
+                For timing, retain separate binaries, use fresh runs, exclude profiling, alternate measured
+                pairs, and report all points and medians. Separate storage setups and allocation diagnostics.
+                Verify native process identity and retain close failures. Supply credentials only at runtime,
+                outside saved evidence and command arguments.
+              </p>
+            </section>
+          </div>
+        </div>
+      </article>
+    </main>
+    <div id="credits"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

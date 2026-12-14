@@ -1,0 +1,80 @@
+.timing .options,
+.medians {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px 28px;
+  margin: 28px 0;
+}
+.timing .switches button {
+  font-size: 15px;
+  padding-inline: 13px;
+}
+.medians,
+.pairs {
+  font-variant-numeric: tabular-nums;
+}
+.medians {
+  font-size: 16px;
+  letter-spacing: -0.02em;
+}
+.medians div:nth-child(2) {
+  color: var(--violet);
+}
+.medians strong {
+  display: block;
+  font:
+    570 clamp(30px, 2.7vw, 54px)/1.3 Archivo,
+    Arial,
+    sans-serif;
+  letter-spacing: -0.05em;
+}
+.medians small {
+  font-size: 0.5em;
+  letter-spacing: -0.01em;
+}
+.pair {
+  display: grid;
+  grid-template-columns: 4em minmax(0, 1fr);
+  align-items: center;
+  margin-top: 13px;
+  font-size: 15px;
+}
+.pair > span {
+  grid-row: span 2;
+}
+.reading {
+  display: grid;
+  grid-template-columns: 1fr 4.2em;
+  align-items: center;
+  text-align: right;
+}
+.reading i {
+  height: 12px;
+  background: var(--ink);
+  transform-origin: left;
+  transition: transform 0.36s cubic-bezier(0.22, 0.7, 0.25, 1);
+}
+.reading:last-child {
+  color: var(--violet);
+}
+.reading:last-child i {
+  background: var(--violet);
+}
+
+@media (max-width: 600px) {
+  .timing .switches button {
+    font-size: 14px;
+    padding-inline: 10px;
+  }
+  .medians {
+    font-size: 14px;
+    gap: 12px;
+  }
+  .medians strong {
+    font-size: 26px;
+  }
+  .pair {
+    font-size: 14px;
+  }
+}

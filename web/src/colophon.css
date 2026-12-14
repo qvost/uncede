@@ -1,0 +1,247 @@
+.colophon {
+  --sky: #c7c1ff;
+  --type: #5534f5;
+  --ground: #0f0d1c;
+  display: block;
+  padding-top: clamp(56px, 7vw, 120px);
+  margin: 0;
+  background: var(--sky);
+  color: var(--ink);
+  font-size: clamp(16px, 1.35vw, 25px);
+  font-weight: 450;
+  isolation: isolate;
+  transition:
+    background-color 0.42s,
+    color 0.42s;
+}
+.directory,
+.footnote {
+  display: flex;
+  justify-content: space-between;
+  padding-inline: var(--edge);
+  gap: 24px;
+}
+.directory {
+  position: relative;
+  z-index: 2;
+  align-items: start;
+}
+.directory nav,
+.author {
+  display: flex;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 0;
+  line-height: 1.5;
+}
+.directory nav a,
+.top {
+  min-height: 40px;
+  font-size: inherit;
+}
+.colophon a {
+  color: inherit;
+}
+.colophon a:hover,
+.copy:hover {
+  color: var(--type);
+}
+.person {
+  font:
+    600 clamp(36px, 3.6vw, 80px)/1.05 Archivo,
+    Arial,
+    sans-serif;
+  letter-spacing: -0.058em;
+  margin-bottom: 12px;
+}
+.mail,
+.copy {
+  display: flex;
+  align-items: center;
+}
+.mail {
+  gap: 4px;
+  margin-top: 18px;
+}
+.mail > a {
+  font-size: 1.23em;
+  letter-spacing: -0.04em;
+}
+.copy {
+  position: relative;
+  width: 42px;
+  height: 42px;
+}
+.copy span {
+  font-size: 14px;
+  position: absolute;
+  top: 100%;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.landscape {
+  --pan: 0;
+  height: clamp(36vw, calc(100svh - 27vw), 40vw);
+  min-height: 170px;
+  position: relative;
+  overflow: clip;
+  margin-top: 2.4vw;
+  user-select: none;
+}
+.sky-name {
+  position: absolute;
+  left: 4vw;
+  top: 2.4vw;
+  font:
+    650 25.9vw/0.9 Archivo,
+    Arial,
+    sans-serif;
+  font-stretch: 105%;
+  letter-spacing: -0.065em;
+  color: var(--type);
+  pointer-events: none;
+  transform: translateX(calc(var(--pan) * -1vw));
+  transition:
+    transform 0.85s ease-out,
+    color 0.42s;
+}
+.landscape img {
+  position: absolute;
+  bottom: -1px;
+  left: -2%;
+  width: 104%;
+  height: auto;
+  pointer-events: none;
+  transform: translateX(calc(var(--pan) * 2.8vw));
+  transition:
+    transform 0.8s ease-out,
+    filter 0.42s;
+}
+.sun {
+  position: absolute;
+  top: 1.5vw;
+  left: 58.5%;
+  border-radius: 50%;
+  background: #fffbd7;
+  width: max(44px, 5.6vw);
+  aspect-ratio: 1;
+  transform: translateX(calc(var(--pan) * 5vw));
+  transition:
+    transform 0.65s ease-out,
+    background-color 0.42s;
+}
+.sun:hover {
+  transform: translateX(calc(var(--pan) * 5vw)) scale(1.1);
+}
+.colophon[data-night='true'] {
+  --type: #b4a7ff;
+  --sky: #1b183d;
+  color: var(--paper);
+}
+.colophon[data-night='true'] .sun {
+  background: #fcf9ff;
+}
+.colophon[data-night='true'] .sun:after {
+  content: '';
+  position: absolute;
+  background: var(--sky);
+  inset: -8% 20% 16% -8%;
+  border-radius: 50%;
+}
+.colophon[data-night='true'] img {
+  filter: brightness(0.72) saturate(1.6);
+}
+.colophon[data-night='true'] :focus-visible {
+  outline-color: var(--soft);
+}
+.footnote {
+  background: var(--ground);
+  color: #e8e5ff;
+  font-size: clamp(14px, 1.15vw, 22px);
+  align-items: center;
+  padding-block: 8px 24px;
+}
+.footnote a {
+  color: inherit;
+  min-height: 44px;
+}
+.footnote a:hover {
+  color: var(--soft);
+}
+@media (max-width: 860px) {
+  .directory {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 26px;
+  }
+  .author {
+    grid-column: 1/-1;
+  }
+  .top {
+    position: absolute;
+    right: var(--edge);
+    top: 0;
+  }
+  .mail {
+    margin-top: 8px;
+  }
+  .directory nav a {
+    min-height: 44px;
+  }
+  .landscape {
+    margin-top: 3vw;
+    height: clamp(35vw, calc(100svh - 575px), 40vw);
+  }
+  .sky-name {
+    top: 4vw;
+  }
+  .sun {
+    top: 0;
+  }
+}
+@media (max-width: 550px) {
+  .directory {
+    gap: 18px 10px;
+  }
+  .top {
+    position: static;
+    justify-self: start;
+    grid-row: 3;
+    font-size: 15px;
+  }
+  .directory nav a {
+    font-size: 15px;
+  }
+  .landscape {
+    height: 57vw;
+    margin-top: 1vw;
+  }
+  .sky-name {
+    top: 13vw;
+    left: 3vw;
+    font-size: 25.2vw;
+  }
+  .landscape img {
+    width: 136%;
+    left: -18%;
+  }
+  .sun {
+    left: 60%;
+    top: 3vw;
+  }
+  .footnote {
+    font-size: 13px;
+    gap: 10px;
+  }
+  .copy span {
+    right: 0;
+  }
+  .mail > a {
+    font-size: 20px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .landscape :is(img, .sky-name, .sun, .sun:hover) {
+    transform: none;
+  }
+}

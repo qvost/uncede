@@ -1,0 +1,24 @@
+{
+  "name": "uncede-web",
+  "private": true,
+  "type": "module",
+  "portless": "uncede",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build --base=./",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "runeicons-react": "0.1.1",
+    "@fontsource-variable/dm-sans": "^5.2.0",
+    "@fontsource-variable/archivo": "^5.2.0"
+  },
+  "devDependencies": {
+    "vite": "^7.3.0",
+    "typescript": "^5.9.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0"
+  }
+}
