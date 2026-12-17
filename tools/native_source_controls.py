@@ -25,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from evaluation_storage import expand_finding_dictionary
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 64 * 1024 * 1024
@@ -254,7 +256,9 @@ def private_access(access, owner):
 
 
 class Native:
-    def __init__(self, base, secret, recorder, original):
+    def __init__(self, base, secret, recorder, original, workspace):
+        require(type(workspace) is int and workspace > 0, "workspace must be an explicit positive integer")
+        self.workspace = workspace
         parsed = urllib.parse.urlsplit(base)
         require(parsed.hostname and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment, "destination URL contains invalid authority or credential fields")
         local = parsed.hostname in ("127.0.0.1", "::1", "localhost") or parsed.hostname.endswith(".localhost")
@@ -273,7 +277,7 @@ class Native:
     def json(self, method, path, body=None):
         plain = urllib.parse.urlsplit(path).path
         require(path.startswith("/api/") and not urllib.parse.urlsplit(path).netloc, "request escaped the API")
-        admitted = method == "GET" and plain in ("/api/profile/user", "/api/workspaces/4/access")
+        admitted = method == "GET" and plain in ("/api/profile/user", f"/api/workspaces/{self.workspace}/access")
         admitted |= method == "GET" and any(plain == self.path(doc) or plain.startswith(self.path(doc) + "/") for doc in self.recorder.documents)
         admitted |= method == "POST" and any(plain in (self.path(doc, "apply"), self.path(doc, "force-reload")) for doc in self.recorder.documents)
         require(admitted, "request references an unowned document or workspace")
@@ -308,12 +312,12 @@ class Native:
         previous = self.recorder.documents.get(document)
         require(previous is None or previous["run"] == str(run), "restoration reused another control document")
         if previous is None:
-            self.recorder.documents[document] = {"case": case, "run": str(run), "workspace": 4, "validated": False, "closed": False}
+            self.recorder.documents[document] = {"case": case, "run": str(run), "workspace": self.workspace, "validated": False, "closed": False}
             self.recorder.write("documents.json", self.recorder.documents)
 
     def admit(self, document):
         metadata = self.json("GET", self.path(document))
-        require(metadata.get("id") == document and metadata.get("workspace", {}).get("id") == 4, "restored document belongs to another identity or workspace")
+        require(metadata.get("id") == document and metadata.get("workspace", {}).get("id") == self.workspace, "restored document belongs to another identity or workspace")
         private_access(self.json("GET", self.path(document, "access")), self.owner)
         self.recorder.documents[document]["validated"] = True
         self.recorder.write("documents.json", self.recorder.documents)
@@ -385,6 +389,10 @@ def finding_map(result, inputs, candidate):
     findings = result["findings"]
     require(len({f["obligation"] for f in findings}) == len(findings) and {f["obligation"] for f in findings} == {o["id"] for o in inputs.contract["obligations"]}, "checker finding inventory differs")
     return {f["obligation"]: f["status"] for f in findings}
+
+
+def probe_copy_arguments(probe, grant):
+    return ["--probe-copy", probe] if grant else []
 
 
 def admitted_probe(run, finding, trace_key, steps, changed):
@@ -478,7 +486,7 @@ class Harness:
     def restore(self, case, side):
         run = self.recorder.root / case / side
         require(not run.exists(), "restoration run must be fresh")
-        _, output, receipt = self.command(self.args.cli, ["restore", "--backup", self.inputs.backup, "--out", run, "--grist-url", self.native.base, "--workspace", "4"], (case, run))
+        _, output, receipt = self.command(self.args.cli, ["restore", "--backup", self.inputs.backup, "--out", run, "--grist-url", self.native.base, "--workspace", self.native.workspace], (case, run))
         key = reference(run, "candidate.ref", "candidate")
         candidate = object_json(run, key)
         document = candidate["destination"]["document_id"]
@@ -495,12 +503,13 @@ class Harness:
 
     def evaluate(self, run, candidate, probe, case):
         traces = [item for key, _ in self.inputs.traces.values() for item in ("--source-trace", key)]
-        commands = [(self.args.cli, ["check", "--run", run, *traces, "--probe-copy", probe]),
-                    (self.args.checker, ["--store", run, "--capture", run / "capture.ref", "--contract", run / "contract.ref", "--candidate", run / "candidate.ref", *traces, "--probe-copy", probe])]
+        probe_args = probe_copy_arguments(probe, case != "display-text-reference")
+        commands = [(self.args.cli, ["check", "--run", run, *traces, *probe_args]),
+                    (self.args.checker, ["--store", run, "--capture", run / "capture.ref", "--contract", run / "contract.ref", "--candidate", run / "candidate.ref", *traces, *probe_args])]
         results = []
         for executable, args in commands:
             code, report, receipt = self.command(executable, args)
-            actual = object_json(run, report["evaluation"])
+            actual = expand_finding_dictionary(object_json(run, report["evaluation"]))
             require(actual == report["result"], "checker report differs from its retained CAS result")
             statuses = finding_map(actual, self.inputs, candidate)
             findings = {item["obligation"]: item for item in actual["findings"]}
@@ -634,6 +643,14 @@ def self_check():
         else:
             raise RuntimeError("self-check accepted a conflicting object")
         require(same_value({"v": [6, False]}, {"v": [6.0, False]}) and not same_value(1, True), "self-check typed scalar comparison")
+        stored_evaluation = {"evaluation_encoding": "finding_dictionary_v1",
+                             "findings": [{"obligation": "snapshot", "result": 0}],
+                             "finding_results": [{"status": "matched", "detail": "same", "evidence": []}],
+                             "verdict": "checked"}
+        expanded_evaluation = expand_finding_dictionary(stored_evaluation)
+        require(expanded_evaluation == {"findings": [{"obligation": "snapshot", "status": "matched",
+                                                       "detail": "same", "evidence": []}],
+                                        "verdict": "checked"}, "self-check stored evaluation expansion")
         recorder = Recorder(root, "test-runtime-secret")
         receipt = recorder.receipt("redaction", {"value": "test-runtime-secret"})
         require(b"test-runtime-secret" not in read_bytes(root / receipt["path"]), "self-check credential retention")
@@ -644,8 +661,9 @@ def self_check():
             pass
         else:
             raise RuntimeError("self-check accepted shared access")
-        native = Native("http://127.0.0.1:1", "test-runtime-secret", recorder, "original")
-        for method, path in (("GET", "/api/docs/original"), ("POST", "/api/docs/unowned/apply")):
+        native = Native("http://127.0.0.1:1", "test-runtime-secret", recorder, "original", 5)
+        for method, path in (("GET", "/api/docs/original"), ("POST", "/api/docs/unowned/apply"),
+                             ("GET", "/api/workspaces/4/access"), ("POST", "/api/workspaces/4/import")):
             try:
                 native.json(method, path)
             except RuntimeError as error:
@@ -681,7 +699,7 @@ def main():
     parser.add_argument("--source-run", type=Path)
     parser.add_argument("--backup", type=Path)
     parser.add_argument("--source-trace", action="append", default=[], help="source CAS digest or reference path; default discovers source_trace refs")
-    parser.add_argument("--workspace", type=int, help="explicitly authorized disposable workspace, must be 4")
+    parser.add_argument("--workspace", type=int, help="explicitly authorized owner-only disposable workspace ID")
     parser.add_argument("--cli", type=Path, default=ROOT / "target/release/uncede")
     parser.add_argument("--checker", type=Path, default=ROOT / "target/release/exitcheck")
     parser.add_argument("--out", type=Path, help="fresh private evidence directory")
@@ -698,7 +716,7 @@ def main():
     if args.inspect_inputs:
         print(json.dumps({"status": "passed", "scope": "local input integrity and sequence binding only; native trace admission remains the checker's responsibility", "bindings": inputs.input_bindings, "controls": inputs.selection}))
         return 0
-    require(args.workspace == 4, "this invocation is authorized only for explicitly selected workspace 4")
+    require(type(args.workspace) is int and args.workspace > 0, "explicit positive --workspace is required")
     require(args.out is not None and not args.out.exists() and not args.out.is_symlink(), "provide a fresh --out directory")
     output = args.out.resolve()
     require(all(output != source and source not in output.parents and output not in source.parents for source in (inputs.source, inputs.backup)), "output overlaps immutable inputs")
@@ -708,10 +726,10 @@ def main():
     require(base and secret, "runtime GRIST_URL and GRIST_API_KEY are required")
     output.mkdir(parents=True, mode=0o700)
     recorder = Recorder(output, secret)
-    native = Native(base, secret, recorder, inputs.candidate["destination"]["document_id"])
+    native = Native(base, secret, recorder, inputs.candidate["destination"]["document_id"], args.workspace)
     harness = Harness(args, inputs, recorder, native)
     recorder.write("inputs.json", inputs.input_bindings)
-    recorder.write("run.json", {"source": "retained native Notion observations and actual source edit traces", "destination": "fresh native Grist restorations", "workspace": 4,
+    recorder.write("run.json", {"source": "retained native Notion observations and actual source edit traces", "destination": "fresh native Grist restorations", "workspace": args.workspace,
         "executables": harness.hashes, "harness_sha256": digest(read_bytes(Path(__file__))), "controls": inputs.selection,
         "limits": ["Scope is the exact retained source observations and executed declared sequences.", "Collectors and vendor-response provenance remain trusted; hashes do not authenticate vendors.", "No Notion or LLM request is made. Removing their child environment variables does not establish network denial.", "Constant and plus-three controls retain native Numeric formulas and equal initial snapshot values.", "Owned document pairs are retained and closed through native force-reload. No unrelated document is addressed.", "No performance, held-out, or ranking claim."]})
     status, error = "passed", None
@@ -719,7 +737,7 @@ def main():
         profile = native.json("GET", "/api/profile/user")
         native.owner = profile.get("id")
         require(isinstance(native.owner, int) and not isinstance(native.owner, bool) and native.owner > 0 and profile.get("anonymous") is not True, "native owner is unobserved")
-        private_access(native.json("GET", "/api/workspaces/4/access"), native.owner)
+        private_access(native.json("GET", f"/api/workspaces/{args.workspace}/access"), native.owner)
         for case in CASES:
             harness.case(case)
         require(len(recorder.documents) == 2 * len(CASES), "control run did not create distinct owned pairs")

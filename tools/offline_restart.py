@@ -158,8 +158,8 @@ class ManagedRestart:
 
 
 class RestartBridge(offline.HostBridge):
-    def __init__(self, base, token, output, restart):
-        super().__init__(base, token, output)
+    def __init__(self, base, token, output, restart, workspace=4):
+        super().__init__(base, token, output, workspace)
         self.restart = restart
 
     def forward(self, method, path, payload, content_type):
@@ -176,9 +176,12 @@ def main():
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--layout", type=Path)
+    parser.add_argument("--workspace", type=int, required=True,
+                        help="explicit authorized disposable fixture workspace ID")
     parser.add_argument("--session", required=True)
     parser.add_argument("--owner-pid", type=int, required=True)
     args = parser.parse_args()
+    workspace = offline.validate_workspace(args.workspace)
     os.umask(0o077)
     output, backup, cli = args.out.resolve(), args.backup.resolve(), args.cli.resolve()
     runtime = offline.ROOT / ".uncede-work/runtime/grist"
@@ -199,7 +202,7 @@ def main():
     shutil.copytree(backup, copied)
     config = {"out": str(output), "backup": str(copied), "cli": str(cli),
               "socket": str(output / "grist-bridge.sock"), "host_netns": os.readlink("/proc/self/ns/net"),
-              "layout_sha256": offline.sha((output / "layout.json").read_bytes())}
+              "layout_sha256": offline.sha((output / "layout.json").read_bytes()), "workspace": workspace}
     evidence.write("worker-config.json", config)
     environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "GRIST_API_KEY": token}
     command = [shutil.which("bwrap"), "--die-with-parent", "--new-session", "--unshare-user",
@@ -209,10 +212,11 @@ def main():
         "--_worker-config", str(output / "worker-config.json")]
     evidence.write("run.json", {"argv": command, "cli_sha256": offline.sha(cli.read_bytes()),
         "harness_sha256": offline.sha(Path(__file__).read_bytes()),
-        "worker_sha256": offline.sha(Path(offline.__file__).read_bytes()), "environment_names": sorted(environment)})
+        "worker_sha256": offline.sha(Path(offline.__file__).read_bytes()), "workspace": workspace,
+        "environment_names": sorted(environment)})
     restart = ManagedRestart(runtime, args.session, args.owner_pid, evidence)
     try:
-        with RestartBridge(base, token, output, restart) as bridge:
+        with RestartBridge(base, token, output, restart, workspace) as bridge:
             result = subprocess.run(command, cwd=output, env=environment, capture_output=True,
                                     text=True, timeout=900, check=False)
             evidence.write("namespace-process.json", {"exit_code": result.returncode,

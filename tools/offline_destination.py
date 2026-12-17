@@ -2,7 +2,7 @@
 """Prove a bounded Uncede restore/edit workflow under real IP network denial.
 
 The CLI and its loopback bridge run in a new bwrap network namespace. A host
-AF_UNIX bridge admits only workspace 4 import/access and this run's new docs.
+AF_UNIX bridge admits only the selected workspace and this run's new docs.
 The native Grist server remains outside that network namespace.
 """
 
@@ -44,6 +44,11 @@ DEFAULT_LAYOUT = {
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def validate_workspace(value):
+    require(type(value) is int and value > 0, "workspace must be an explicit positive integer")
+    return value
 
 
 def sha(data):
@@ -169,7 +174,8 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
 class HostBridge:
     """Fixed-origin allowlist. A request can never select its forwarding origin."""
 
-    def __init__(self, base, token, output):
+    def __init__(self, base, token, output, workspace=4):
+        self.workspace = validate_workspace(workspace)
         parsed = urllib.parse.urlsplit(base)
         require(parsed.scheme in ("http", "https") and parsed.hostname, "invalid GRIST_URL")
         require(not parsed.username and not parsed.password and not parsed.query and
@@ -183,8 +189,8 @@ class HostBridge:
         self.documents = set()
         self.lock = threading.RLock()
         self.evidence.write("policy.json", {"fixed_grist_origin": urllib.parse.urlunsplit(parsed),
-            "workspace": 4, "initial_document_allowlist": [],
-            "document_admission": "Only IDs in successful native workspace 4 import responses",
+            "workspace": self.workspace, "initial_document_allowlist": [],
+            "document_admission": "Only IDs in successful imports into the selected native workspace",
             "document_post_routes": ["/apply", "/force-reload"],
             "redirects_followed": False, "external_origins_from_request": False})
         self.path = output / "grist-bridge.sock"
@@ -219,9 +225,9 @@ class HostBridge:
         parsed = urllib.parse.urlsplit(target)
         require(not parsed.scheme and not parsed.netloc and not parsed.fragment, "external request target denied")
         path, query = parsed.path, urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-        if method == "GET" and path in ("/api/profile/user", "/api/workspaces/4/access") and not query:
+        if method == "GET" and path in ("/api/profile/user", f"/api/workspaces/{self.workspace}/access") and not query:
             return
-        if method == "POST" and path == "/api/workspaces/4/import" and not query:
+        if method == "POST" and path == f"/api/workspaces/{self.workspace}/import" and not query:
             return
         match = re.fullmatch(r"/api/docs/([A-Za-z0-9_-]+)(.*)", path)
         require(match is not None, "path is outside the explicit fixture routes")
@@ -254,7 +260,7 @@ class HostBridge:
         receipt = self.evidence.receipt("native-http", {"request": {"method": method, "path": path,
              "content_type": content_type, "body": body_record(payload)}, "response": {"status": status,
              "content_type": kind, "body": body_record(body)}, "duration_ms": round((time.monotonic()-started)*1000, 3)})
-        if method == "POST" and path == "/api/workspaces/4/import" and 200 <= status < 300:
+        if method == "POST" and path == f"/api/workspaces/{self.workspace}/import" and 200 <= status < 300:
             imported = json.loads(body)
             document = imported.get("id") if isinstance(imported, dict) else None
             require(isinstance(document, str) and re.fullmatch(r"[A-Za-z0-9_-]+", document),
@@ -262,7 +268,7 @@ class HostBridge:
             with self.lock:
                 require(document not in self.documents, "import returned an existing run document")
                 self.documents.add(document)
-                self.evidence.write("documents.json", {"workspace": 4, "imported_documents": sorted(self.documents),
+                self.evidence.write("documents.json", {"workspace": self.workspace, "imported_documents": sorted(self.documents),
                                                         "registration_receipt": receipt})
         return status, body, kind
 
@@ -362,6 +368,7 @@ def files(path):
 
 
 def namespace_worker(config):
+    workspace = validate_workspace(config["workspace"])
     token = os.environ.get("GRIST_API_KEY", "")
     require(token, "runtime Grist credential missing")
     output = Path(config["out"])
@@ -428,7 +435,8 @@ def namespace_worker(config):
         for method, path, headers in [
             ("GET", "/api/docs/unregistered-offline-proof/access", None),
             ("POST", "/api/docs/unregistered-offline-proof/force-reload", None),
-            ("GET", "/api/workspaces/5/access", None),
+            ("GET", f"/api/workspaces/{workspace + 1}/access", None),
+            ("POST", f"/api/workspaces/{workspace + 1}/import", None),
             ("GET", "https://example.invalid/api/profile/user", None),
             ("CONNECT", "example.invalid:443", None),
             ("GET", "/api/profile/user", {"Host": "example.invalid"}),
@@ -441,13 +449,13 @@ def namespace_worker(config):
         require(source_origin in ("native", "synthetic"), "backup capture has an unsupported source origin")
         command(["inspect", "--capture", backup], (0,))
         result = command(["restore", "--backup", backup, "--out", restored,
-                          "--grist-url", bridge.url, "--workspace", "4"], (0,))
+                          "--grist-url", bridge.url, "--workspace", workspace], (0,))
         _, candidate = object_ref(restored, "candidate")
         document = candidate["destination"]["document_id"]
         require(re.fullmatch(r"[A-Za-z0-9_-]+", document), "unsafe restored identity")
         evidence.expect("restore reports the same new destination", result["destination"]["document_id"] == document)
         _, metadata, _ = request("GET", f"/api/docs/{document}")
-        evidence.expect("restored document belongs to workspace 4", metadata["workspace"]["id"] == 4)
+        evidence.expect("restored document belongs to the selected workspace", metadata["workspace"]["id"] == workspace)
         check = command(["check", "--run", restored], (2,))
         evaluation = check["result"]
         evidence.expect("embedded source retains captured provenance", evaluation["source_origin"] == source_origin,
@@ -494,7 +502,7 @@ def namespace_worker(config):
                         task_receipt)
         evidence.expect("referenced native row has the new title", customer_values[target][customer_columns[identities["customer_title_property"]]] == renamed,
                         customer_receipt)
-        evidence.write("result.json", {"status": "passed", "document": document, "workspace": 4,
+        evidence.write("result.json", {"status": "passed", "document": document, "workspace": workspace,
             "assertions": len(evidence.assertions), "source_origin": source_origin, "source_equivalence": "unverified",
             "layout_sha256": layout_digest, "document_reload": "native force-reload followed by fresh native reads; process lifecycle requires separate host evidence",
             "boundary": "CLI, Python worker, and loopback bridge only. Native Grist remains outside the network namespace."})
@@ -504,7 +512,7 @@ def namespace_worker(config):
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--backup", type=Path, help="portable native Customers/Tasks backup directory")
-    parser.add_argument("--workspace", type=int, choices=(4,), default=4, help="explicit disposable fixture workspace, fixed to 4")
+    parser.add_argument("--workspace", type=int, help="explicit authorized disposable fixture workspace ID")
     parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/uncede", help="compiled Uncede executable")
     parser.add_argument("--layout", type=Path, help="exact eight-key source identity JSON; defaults to the historical synthetic fixture")
     parser.add_argument("--out", type=Path, help="fresh private evidence directory, required")
@@ -518,6 +526,7 @@ def main():
     if args._worker_config:
         return namespace_worker(json.loads(args._worker_config.read_bytes()))
     require(args.backup is not None and args.out is not None, "--backup and --out are required")
+    workspace = validate_workspace(args.workspace)
     identities, layout_input_digest = read_layout(args.layout) if args.layout else (dict(DEFAULT_LAYOUT), None)
     backup, output, cli = args.backup.resolve(), args.out.resolve(), args.cli.resolve()
     require(backup.is_dir() and cli.is_file(), "backup directory and built CLI must exist")
@@ -538,7 +547,7 @@ def main():
     evidence.write("portable-files.json", before)
     config = {"out": str(output), "backup": str(copied), "cli": str(cli),
               "socket": str(output / "grist-bridge.sock"), "host_netns": os.readlink("/proc/self/ns/net"),
-              "layout_sha256": layout_digest}
+              "layout_sha256": layout_digest, "workspace": workspace}
     evidence.write("worker-config.json", config)
     environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "GRIST_API_KEY": token}
     command = [shutil.which("bwrap"), "--die-with-parent", "--new-session", "--unshare-user",
@@ -547,7 +556,7 @@ def main():
                "--chdir", str(output), sys.executable, "-B", str(Path(__file__).resolve()),
                "--_worker-config", str(output / "worker-config.json")]
     evidence.write("run.json", {"harness_sha256": sha(Path(__file__).read_bytes()), "cli_sha256": sha(cli.read_bytes()),
-        "argv": command, "workspace": 4, "environment_names": sorted(environment),
+        "argv": command, "workspace": workspace, "environment_names": sorted(environment),
         "layout": {"private_copy": "layout.json", "sha256": layout_digest, "input_sha256": layout_input_digest,
                    "selection": "explicit JSON" if args.layout else "historical synthetic fixture defaults"},
         "boundary": "bwrap unshares network and PID namespaces for worker, CLI children, and loopback bridge. The host AF_UNIX forwarder and native Grist backend remain outside.",
@@ -557,7 +566,7 @@ def main():
                    "Captured provenance is retained. This run supplies no native source edit comparison or benchmark ranking.",
                    "Only documents newly imported by this run may be read or edited. Those documents remain for inspection."]})
     try:
-        with HostBridge(base, token, output) as bridge:
+        with HostBridge(base, token, output, workspace) as bridge:
             result = subprocess.run(command, env=environment, cwd=output, capture_output=True, text=True,
                                     timeout=900, check=False)
             evidence.write("namespace-process.json", {"exit_code": result.returncode, "stdout": result.stdout,

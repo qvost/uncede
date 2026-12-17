@@ -11,10 +11,10 @@ The server must already run with an API credential and a dedicated, disposable w
 Build the CLI with `cargo build -p uncede-cli`. Supply `GRIST_URL` and `GRIST_API_KEY` through the runtime environment, then run:
 
 ```sh
-python3 tools/native_integration.py --workspace 4
+python3 tools/native_integration.py --workspace 5
 ```
 
-Workspace `4` is the parent task's dedicated disposable fixture workspace. For another local fixture, pass its explicitly designated workspace ID. The script does not discover or select a workspace for you.
+Workspace `5` is the authorized local release fixture. Historical workspace `4` is not authorized for new writes. For another local fixture, pass its explicitly authorized owner-only disposable workspace ID. The script does not discover or select a workspace for you.
 
 `--cli` selects a compiled CLI. `--out` selects a new evidence directory. `--case` selects one case. The default runs the four row, edit, and restoration cases plus six creation recovery controls.
 
@@ -28,7 +28,7 @@ The roundtrip case checks native rows, reference identities, column metadata, an
 
 The workflow publishes a native `.grist` file and its portable evidence directory. It copies that directory, makes the original input paths unavailable, and restores through a fresh CLI process into a new document. The restored state must match independent native reads. A subsequent edit must recalculate `11` to `22`.
 
-The recovery case forwards a real row insertion to Grist, retains its successful native response, and discards that response before the CLI sees it. A second CLI process resumes the same journal through the same proxy. The workflow checks stable candidate identity, one document creation, one row insertion, and no duplicate rows.
+The recovery case forwards a real action bundle containing a customer row insertion to Grist, retains its successful native response, and discards that response before the CLI sees it. The trigger inspects every action in the bundle. A second CLI process resumes the same journal through the same proxy. The workflow checks stable candidate identity, one document creation, one row insertion, and no duplicate rows.
 
 The owner-edit case makes a native edit after the lost insertion response. Restart must stop and preserve the owner's value.
 

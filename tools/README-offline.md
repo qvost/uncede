@@ -4,7 +4,7 @@
 
 The namespace has only loopback. The worker records interface, address, route, and namespace facts. It also attempts a real TCP connection to `1.1.1.1:443` and requires failure. The CLI and loopback HTTP bridge inherit only `PATH`, `LANG`, and the runtime `GRIST_API_KEY`. No source or LLM credential is passed to them.
 
-The loopback bridge connects through a private AF_UNIX socket to a host forwarder. That forwarder has one fixed Grist origin, selected once from runtime `GRIST_URL`. Requests cannot select another origin. It admits only the profile route, workspace `4` access/import routes, and specified routes for documents newly imported by this run. Those document routes include native `force-reload`. It denies arbitrary hosts, absolute external URLs, `CONNECT`, other workspaces, and every preexisting document, including attempts to reload one. The proof explicitly exercises these denials.
+The loopback bridge connects through a private AF_UNIX socket to a host forwarder. That forwarder has one fixed Grist origin, selected once from runtime `GRIST_URL`. Requests cannot select another origin. It admits only the profile route, the explicitly selected workspace's access/import routes, and specified routes for documents newly imported by this run. Those document routes include native `force-reload`. It denies arbitrary hosts, absolute external URLs, `CONNECT`, other workspaces, and every preexisting document, including attempts to reload one. The proof explicitly exercises these denials.
 
 The host forwarder and native Grist backend remain outside the network namespace. The result establishes network denial for the CLI process tree while admitting the named destination through a restricted bridge. It does not establish network isolation of Grist itself. The read-only host mount also does not make this a sandbox for malicious software.
 
@@ -15,12 +15,12 @@ Build the CLI first. Supply `GRIST_URL` and `GRIST_API_KEY` through the parent p
 ```sh
 python3 tools/offline_destination.py \
   --backup .uncede-work/integration/portable-backup \
-  --workspace 4 \
+  --workspace 5 \
   --cli target/debug/uncede \
   --out .uncede-work/offline-proof
 ```
 
-The output directory must be new. Workspace `4` must be the explicitly designated disposable fixture workspace. The backup must be the native Customers/Tasks portable fixture with its original captured values. The script creates, reloads, and edits one imported document. It preserves all preexisting documents and the original portable backup.
+The output directory must be new. `--workspace` is required and must name the explicitly authorized owner-only disposable workspace. The local release preparation uses workspace `5`; historical workspace `4` is not authorized for new writes. For another fixture, supply its authorized positive workspace ID. The backup must be the native Customers/Tasks portable fixture with its original captured values. The script creates, reloads, and edits one imported document. It preserves all preexisting documents and the original portable backup.
 
 Pass `--layout path/to/layout.json` for a capture with different identities. The JSON object must contain exactly these keys, each with a nonempty string of at most 256 characters. The two data-source identities must differ. Extra, missing, and duplicate keys are rejected.
 
@@ -50,3 +50,5 @@ It then changes native Estimate to `7`, requires the numeric native formula resu
 `host/documents.json` lists only imports admitted during this run. Both bridges close on exit and the private Unix socket is removed. A successful run leaves its imported document available for independent inspection. A failed run retains its evidence and any import identity already received, then exits nonzero. No native Notion equivalence, Grist server network isolation, performance comparison, or benchmark ranking follows from this proof.
 
 The parent must operate this workflow against the actual native Grist service. Syntax and help checks alone do not establish that the host supports unprivileged namespaces or that the native restore/edit workflow passes.
+
+For a complete managed backend restart, run `offline_restart.py` with the same backup, CLI, layout, output and explicit `--workspace`, plus the current `--session` and stable harness `--owner-pid`. It refuses shared or retained fixture ownership, observes old process identities and listener shutdown, then verifies the restarted native data, schema, access and history before the isolated worker edits the restored document. Historical restart receipts retain their original scope.

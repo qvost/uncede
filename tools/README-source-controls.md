@@ -1,6 +1,6 @@
 # Native source adversarial controls
 
-`native_source_controls.py` checks the declared Customers/Tasks behavior against original native Notion evidence. It restores ten new native Grist documents into explicitly selected disposable workspace `4`. Each of the five control cases has its own candidate document and an identical disposable probe copy.
+`native_source_controls.py` checks the declared Customers/Tasks behavior against original native Notion evidence. It restores ten new native Grist documents into an explicitly selected owner-only disposable workspace. Local release preparation uses workspace `5`. Each of the five control cases has its own candidate document and an identical disposable probe copy.
 
 The script never contacts Notion. It reads the supplied source run and portable backup locally. It discovers `source_trace` references in the run, or accepts repeated `--source-trace` digest or reference arguments. It checks content hashes and frozen sequence bindings, then copies only each selected trace object and its response-body closure into each restored store. The product backup and its evidence closure remain unchanged. Original journals are not copied.
 
@@ -16,10 +16,10 @@ These commands do not read runtime credentials or make network requests. Input i
 For native execution, build the exact CLI and independently buildable checker. Supply `GRIST_URL` and `GRIST_API_KEY` through the runtime environment, then run:
 
 ```sh
-python3 tools/native_source_controls.py --source-run .uncede-work/native-notion/account-01/run-06 --backup .uncede-work/native-notion/account-01/backup-06 --workspace 4 --cli target/release/uncede --checker target/release/exitcheck --out .uncede-work/native-notion/account-01/source-controls-05
+python3 tools/native_source_controls.py --source-run .uncede-work/native-notion/account-01/run-06 --backup .uncede-work/native-notion/account-01/backup-06 --workspace 5 --cli target/release/uncede --checker target/release/exitcheck --out .uncede-work/native-notion/account-01/source-controls-new
 ```
 
-The output directory must be new and must not overlap either input. The harness records executable hashes and checks them before and after every command. Credentials stay in runtime environments and authorization headers. They are never command arguments or saved environment dumps. Source and LLM credential variables are removed from child processes. This is not a network-denial proof.
+The output directory must be new and must not overlap either input. `--workspace` must explicitly name the authorized positive workspace ID. Historical workspace `4` is not authorized for new local release writes. The harness records executable hashes and checks them before and after every command. Credentials stay in runtime environments and authorization headers. They are never command arguments or saved environment dumps. Source and LLM credential variables are removed from child processes. This is not a network-denial proof.
 
 The five paired controls are:
 

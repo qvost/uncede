@@ -536,11 +536,11 @@ class FaultProxy:
                                 owner.creation_intent(body, "before-native-create")
                     if is_alias and owner.run is not None:
                         owner.creation_intent(None, "before-native-alias-lookup")
-                    action = body[0] if self.path.endswith("/apply") and isinstance(body, list) and body else None
-                    is_rows = bool(action and action[0] == "BulkAddRecord" and action[1] == "Customers")
-                    is_references = bool(action and action[0] == "BulkAddOrUpdateRecord")
+                    actions = body if self.path.endswith("/apply") and isinstance(body, list) else []
+                    is_rows = any(action[0] == "BulkAddRecord" and action[1] == "Customers" for action in actions)
+                    is_references = any(action[0] == "BulkAddOrUpdateRecord" for action in actions)
                     with owner.lock:
-                        if action:
+                        if actions:
                             owner.apply_writes += 1
                         if is_rows:
                             owner.row_writes += 1
