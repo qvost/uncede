@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,14 @@ def require(condition, message):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def msrv_verified(rustc_output, declared):
+    match = re.match(r"^rustc (\d+)\.(\d+)\.(\d+)(?:\s|$)", rustc_output)
+    declared_match = re.fullmatch(r"(\d+)\.(\d+)", declared)
+    if not match or not declared_match:
+        return False
+    return tuple(map(int, match.groups()[:2])) == tuple(map(int, declared_match.groups()))
 
 
 def write_json(path, value):
@@ -202,7 +211,8 @@ def main():
             return log
 
         command("cargo-version", [cargo, "--version", "--verbose"])
-        command("rustc-version", [rustc, "--version", "--verbose"])
+        rustc_log = command("rustc-version", [rustc, "--version", "--verbose"])
+        rustc_output = rustc_log.read_text().splitlines()[0]
         command("build", [cargo, "build", "--manifest-path", manifest_path, "--locked", "--release",
                           "--package", "uncede-check", "--bin", "exitcheck"])
         command("cargo-tree", [cargo, "tree", "--manifest-path", manifest_path, "--locked",
@@ -224,13 +234,17 @@ def main():
         executable = workspace / "target/release/exitcheck"
         require(executable.is_file(), "release exitcheck was not produced")
         command("exitcheck-help", [str(executable), "--help"], timeout=30)
+        declared_msrv = root["workspace"]["package"]["rust-version"]
         result = {"status": "passed", "evidence": str(output), "executable": str(executable),
             "executable_sha256": sha(executable.read_bytes()), "executable_bytes": executable.stat().st_size,
             "standalone_lock_sha256": lock_hash, "local_packages": sorted(local), "dependency_packages": len(names),
-            "source_files": len(inventory)-2, "cargo_build_jobs": 4, "declared_msrv": "1.89",
+            "source_files": len(inventory)-2, "cargo_build_jobs": 4,
+            "declared_msrv": declared_msrv, "rustc": rustc_output,
+            "msrv_verified": msrv_verified(rustc_output, declared_msrv),
             "boundary": "Fresh copies of exact artifact/check sources; minimal workspace; root-locked registry versions; separate compiled target; normal host Cargo/rustc and registry cache.",
-            "limitations": ["The actual compiler version is in rustc-version.log. This run does not prove compilation on the declared MSRV.",
-                            "Physical source and dependency-graph independence is established; hostile filesystem/toolchain isolation is not.",
+            "limitations": (["The build did not use a compiler from the declared MSRV series."]
+                            if not msrv_verified(rustc_output, declared_msrv) else [])
+                           + ["Physical source and dependency-graph independence is established; hostile filesystem/toolchain isolation is not.",
                             "Normal Cargo registry downloads may occur. No application service or native product API is contacted by this harness.",
                             "This build does not establish native source/destination behavior or byte-for-byte reproducibility across machines."]}
         write_json(output / "result.json", result)
