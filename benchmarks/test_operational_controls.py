@@ -1,5 +1,6 @@
 """Credential-free instrumentation checks. No servers or native evidence."""
 
+import contextlib
 import copy
 import json
 from pathlib import Path
@@ -151,7 +152,7 @@ class ScopedInstrumentation(unittest.TestCase):
         raw = encoded(candidate)
         (objects / sha(raw)).write_bytes(raw)
         (self.root / "candidate.ref").write_bytes(encoded({"format_version": 1, "kind": "candidate", "digest": sha(raw)}))
-        with sqlite3.connect(self.root / "run.sqlite") as db:
+        with contextlib.closing(sqlite3.connect(self.root / "run.sqlite")) as db, db:
             db.execute("CREATE TABLE effects(seq INTEGER PRIMARY KEY,completed INTEGER)")
             db.execute("INSERT INTO effects VALUES(0,1)")
         before = len(self.client.calls)
