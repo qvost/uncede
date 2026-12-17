@@ -12,9 +12,15 @@ The [10,000-task batching comparison](docs/benchmarks/migration-batching.md) com
 
 On Linux, `migrate --background` starts a detached job and returns its state and result paths. Read progress with `jobs status --run <run directory>`. Returning from the launcher does not mean migration or checking has completed. See the [background job guide](crates/cli/README.md).
 
-The current source passed `193` Rust tests, `180` benchmark Python tests, `13` tool Python tests, strict workspace Clippy, and formatting checks. These source checks are separate from the native campaign. The Python suite still emits the existing SQLite `ResourceWarning` described in the historical record.
+The current source passed `211` Rust tests with Rust `1.89.0`, `180` benchmark Python tests, `22` tool Python tests, strict all-target workspace Clippy, and formatting checks. Both Python suites completed without warnings.
 
-## Verified release11 scope
+## Download v0.1.0
+
+The [v0.1.0 release](https://github.com/qvost/uncede/releases/tag/v0.1.0) provides a Linux x86_64 GNU archive containing `uncede` and the independently built `exitcheck`. Download `SHA256SUMS` with the archive and run `sha256sum --check --ignore-missing SHA256SUMS` before extracting it. The release also includes the source inventory, verification results, and check logs. See the [public release verification record](docs/verification-v0.1.0.md) for scope and platform limits.
+
+The earlier local bundle remains at `.uncede-work/releases/uncede-local-12-linux-x86_64.tar.gz`. Its [release12 verification record](docs/verification-release12.md) and [machine-readable record](docs/verification-release12.json) describe that historical, uncommitted snapshot. They are preserved separately from the public release.
+
+## Release11 behavior (historical)
 
 The verified `release11` route supports plain text titles and rich text, numbers, checkboxes, relations with at most one observed target, and exact integer doubling with signed 32-bit inputs using `prop("...") * 2`. Formula outputs use Grist's native `Numeric` column type. General formulas, multi-target relations, and other unsupported properties remain blocked or explicitly disclosed in that release.
 
@@ -32,7 +38,7 @@ The full records retain exact metrics, evidence digests, and limits. Raw capture
 
 ## Build and try a synthetic fixture
 
-The declared minimum Rust version in `Cargo.toml` is `1.89`, though `release09`, `release10`, and `release11` builds used Rust `1.99.1` and `1.89` has not been independently exercised.
+The declared minimum Rust version in `Cargo.toml` is `1.89`. The workspace suite and the independent checker both passed with Rust `1.89.0`. The local CLI release build and strict Clippy check used Rust `1.99.1`.
 
 ```sh
 cargo build --release --locked --workspace

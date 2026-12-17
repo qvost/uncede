@@ -1,0 +1,277 @@
+{
+  "binaries": {
+    "exitcheck": {
+      "build_record": ".uncede-work/release-readiness/final-01/standalone-checker-rust189-final/result.json",
+      "bytes": 5900352,
+      "declared_msrv": "1.89",
+      "dependency_packages": 154,
+      "msrv_verified": true,
+      "path": "bin/exitcheck",
+      "rustc": "1.89.0",
+      "sha256": "0fb9c4ef97a8c826596e62409e92419734c5f3843d9b2c6d76a9f4fea0530d20",
+      "source_crates": [
+        "artifact",
+        "check"
+      ],
+      "source_files": 24,
+      "standalone_lock_sha256": "7f0cc86ab4221df5373629e73f6b7fb10ce67806fc3a99b172c2bf79bb816cf8"
+    },
+    "uncede": {
+      "build_record": ".uncede-work/release-readiness/final-01/release-build.json",
+      "bytes": 11248536,
+      "path": "bin/uncede",
+      "rustc": "1.99.1",
+      "sha256": "601cc0873317c8f3b9c93ab4331d48d7885d0c367f53651d81532aaae0176107"
+    }
+  },
+  "checks": {
+    "benchmark_python_tests": {
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "benchmarks",
+        "-p",
+        "test_*.py",
+        "-v"
+      ],
+      "failed": 0,
+      "log": ".uncede-work/release-readiness/final-01/python-benchmarks-final-02.log",
+      "log_sha256": "a322ef45f6d98eb1dbf130cedac4eef7c19835c65226344ccf81823a7ad7ccd6",
+      "passed": 180,
+      "record": ".uncede-work/release-readiness/final-01/python-benchmarks-final-02.json",
+      "record_sha256": "c76b67b6e52902d11786cbaa84605e63bd6f29876627e959c12f944bbe2377fa",
+      "status": "passed"
+    },
+    "format": {
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "log": ".uncede-work/release-readiness/final-01/fmt-release-final.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "record": ".uncede-work/release-readiness/final-01/fmt-release-final.json",
+      "record_sha256": "8bbee4c54844031129d58f4082b74c2b55bcb0ec9f86de43ca0713af0fbc70e0",
+      "status": "passed"
+    },
+    "rust_tests": {
+      "command": [
+        ".uncede-work/release-readiness/final-01/rustup-home/toolchains/1.89.0-x86_64-unknown-linux-gnu/bin/cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "failed": 0,
+      "log": ".uncede-work/release-readiness/final-01/rust189-tests.log",
+      "log_sha256": "b7e2ef9db23310ab8bbd445bd591ecbb6e9a325b4c2234d3c841838ec540735a",
+      "passed": 211,
+      "record": ".uncede-work/release-readiness/final-01/rust189-tests.json",
+      "record_sha256": "86961ff0fd777fc2199466693e27fccc1b0e278b68b6ec4235fa52b40e9f01e4",
+      "rustc": "1.89.0",
+      "status": "passed"
+    },
+    "strict_clippy": {
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "log": ".uncede-work/release-readiness/final-01/clippy-final.log",
+      "log_sha256": "2bc3139be084ace563deac4f3174c9ea19c6506d7cad8b77652d350cbe769282",
+      "record": ".uncede-work/release-readiness/final-01/clippy-final.json",
+      "record_sha256": "5c6b47e7bf6f663a4ea9bb4c8c7c954ec7f38323df0bfc9be99de0d5b5545e04",
+      "rustc": "1.99.1",
+      "status": "passed"
+    },
+    "tool_python_tests": {
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tools",
+        "-p",
+        "test_*.py",
+        "-v"
+      ],
+      "failed": 0,
+      "log": ".uncede-work/release-readiness/final-01/python-tools-final-02.log",
+      "log_sha256": "1061f958bfa4158bea69876c6476d167e233364b4cca8a158b6b331ba21ae457",
+      "passed": 22,
+      "record": ".uncede-work/release-readiness/final-01/python-tools-final-02.json",
+      "record_sha256": "ce9afdcd1c9851859b4ac1935c35824901d7c65be1910ec7c3e0e10722bc33ee",
+      "status": "passed"
+    },
+    "working_tree_diff": {
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "log": ".uncede-work/release-readiness/final-01/diff-check-release12.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "record": ".uncede-work/release-readiness/final-01/diff-check-release12.json",
+      "record_sha256": "c9d656365055c602cbe257702d38aa8d434b4ab48d0e393c1b330266e16ae715",
+      "status": "passed"
+    }
+  },
+  "created_utc": "2026-12-12T02:30:01.635656+00:00",
+  "fixes": [
+    "Handle a dropped response on any action in a batched Grist apply request.",
+    "Expand compact content-addressed evaluations before comparing them with checker output, using one shared Python helper.",
+    "Do not grant a destination probe copy to the structural-only reference control.",
+    "Require an explicit authorized workspace in native operations.",
+    "Derive standalone checker MSRV status from the observed rustc version.",
+    "Close the benchmark test SQLite connection."
+  ],
+  "format_version": 1,
+  "limits": [
+    "The package was built from a dirty working tree and has no Git commit or tag binding.",
+    "The source-control checks cover retained native source observations and selected edit traces. They do not establish current live Notion behavior or unrestricted source equivalence.",
+    "The offline restore uses synthetic source data. Network denial covers the worker and CLI, not the native Grist host or lifecycle controller.",
+    "The disposable Grist fixture uses trusted formulas with its Python sandbox disabled. These checks do not establish production sandbox security.",
+    "The local bundle is not a public release and was not uploaded or published."
+  ],
+  "native_verification": {
+    "authorized_workspace": 5,
+    "fixture_preflight": {
+      "existing_documents": 518,
+      "log_sha256": "00ea107325edf50fe080b11187d834a0952c9baeef51ca5f49e62b5c6ad3f819",
+      "owner_only": true,
+      "record": ".uncede-work/release-readiness/final-01/fixture-preflight.json",
+      "status": "passed",
+      "workspace": 5
+    },
+    "historical_workspace4_used": false,
+    "live_notion_requests": 0,
+    "new_owner_only_test_documents_across_attempts": 35,
+    "offline_restore": {
+      "assertions": 35,
+      "evidence": ".uncede-work/release-readiness/final-01/offline/result.json",
+      "external_tcp_denied": true,
+      "external_tcp_errno": 101,
+      "native_source_equivalence": "unverified",
+      "server_network_isolation": "not established",
+      "sha256": "1c513246f291620611e1465e9fa22ad0d1557a0be2f6e506792063ff5d5e938e",
+      "source_origin": "synthetic",
+      "status": "passed"
+    },
+    "offline_restore_after_real_restart": {
+      "assertions": 35,
+      "evidence": ".uncede-work/release-readiness/final-01/offline-restart/result.json",
+      "external_tcp_denied": true,
+      "external_tcp_errno": 101,
+      "native_observation_paths_equal": 9,
+      "native_source_equivalence": "unverified",
+      "old_listener_refused": true,
+      "old_processes_exited": true,
+      "restart_receipt": ".uncede-work/release-readiness/final-01/offline-restart/restart.json",
+      "restart_receipt_sha256": "db3e13adcf4ff58e74d7ccc937608dca161b5cc13d2b010f801586a8a5129426",
+      "server_network_isolation": false,
+      "sha256": "3f110574e5f8880dc844a66e6fcc0342196be00298f11f52a851487fe4b76346",
+      "status": "passed",
+      "whole_managed_backend_process_restart": true
+    },
+    "retained_native_source_controls": {
+      "assertions": 74,
+      "cases": [
+        "healthy",
+        "wrong-reference",
+        "frozen-formula",
+        "plus-three-formula",
+        "display-text-reference"
+      ],
+      "documents_created": 10,
+      "evidence": ".uncede-work/release-readiness/final-01/source-controls-release-02/result.json",
+      "sha256": "803c2a6d616f9698680f2ecb206051f23e63b983030d98b19cd398cf0f7465ae",
+      "status": "passed"
+    },
+    "runtime_cleanup": {
+      "application_routes_remaining": 0,
+      "inventory_log_sha256": "9bbf687a1a8f7455603952e8fe9bcf7403d5abd9ac5e94cbbac942dfd0104851",
+      "inventory_record": ".uncede-work/release-readiness/final-01/server-inventory-final.json",
+      "managed_fixture_stopped": true,
+      "shared_tls_proxy_preserved": true,
+      "status_log_sha256": "0de78767a5f42f2ab335149fd596b4331147594e8bbe6f6df9e37e55a4572862",
+      "status_record": ".uncede-work/release-readiness/final-01/server-status-final.json"
+    },
+    "superseded_native_control_attempts": [
+      {
+        "assertions": 4,
+        "documents_created": 2,
+        "evidence": ".uncede-work/release-readiness/final-01/source-controls/result.json",
+        "sha256": "57af16ddbd0f81979c1042e4220278ce807c9aecbfe424f32f981533b93f738a",
+        "status": "failed"
+      },
+      {
+        "assertions": 66,
+        "documents_created": 10,
+        "evidence": ".uncede-work/release-readiness/final-01/source-controls-release/result.json",
+        "sha256": "f602d63c6ac540853774d529426d222f317b19183be65092598387bae6378cee",
+        "status": "failed"
+      }
+    ],
+    "synthetic_native_integration": {
+      "assertions": 112,
+      "documents_created": 11,
+      "evidence": ".uncede-work/release-readiness/final-01/native-integration/result.json",
+      "sha256": "a5791430f1f0a5f2a3265bb5a72652cfc45632d205e80651b61fff994eb09d65",
+      "status": "passed"
+    }
+  },
+  "package": {
+    "archive": ".uncede-work/releases/uncede-local-12-linux-x86_64.tar.gz",
+    "bytes": 7429519,
+    "checksum_file": ".uncede-work/releases/uncede-local-12-linux-x86_64.tar.gz.sha256",
+    "member_checksums": "passed",
+    "members": [
+      "bin/uncede",
+      "bin/exitcheck",
+      "BUILD.json",
+      "GLOSSARY.md",
+      "LICENSE",
+      "LOCAL-RELEASE.md",
+      "SHA256SUMS"
+    ],
+    "platform": "x86_64-unknown-linux-gnu",
+    "sha256": "04be4701c39511389c0088f0b9a0f97a082b4580bf757b053fdf15576e94eeea",
+    "smoke_commands": 6,
+    "smoke_log_sha256": "62f5eb8fc4e111ffb11c19779825e50550e9a18a02ea9bbe19750c6934c615ed",
+    "smoke_record": ".uncede-work/release-readiness/final-01/package-smoke-final.json",
+    "version": "0.1.0"
+  },
+  "release": "local12",
+  "source": {
+    "excluded": [
+      ".git/",
+      ".uncede-work/",
+      ".plannotator/",
+      "plans/",
+      "docs/research/",
+      "target/",
+      "docs/verification-release12.json",
+      "docs/verification-release12.md"
+    ],
+    "file_count": 256,
+    "head": "ced48dbac38556c7ba7f67f95a6201b3a7757262",
+    "index_dirty": false,
+    "source_map": ".uncede-work/release-readiness/final-01/source-map-final.json",
+    "source_map_sha256": "39e995873f14e75795607796625aa8c517326f2c956aed783d46f0649a997aad",
+    "working_tree_dirty": true
+  }
+}

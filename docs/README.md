@@ -38,16 +38,18 @@ Contracts define evaluation requirements. A contract does not establish complete
 
 Full v1 campaigns require separately supplied reviewed freeze, decisions, clarifications, and authorized source evidence. The generic tools and synthetic tests are included. Historical native campaign inputs and receipts remain local.
 
-## Historical verification
+## Verification records
 
-Each record applies to its named release and frozen snapshot. Later source changes need separate verification.
+Each record applies to its named release and source snapshot. Later source changes need separate verification. The local release12 binary bundle stays under `.uncede-work/releases/` and is not distributed with the repository.
 
 | Release | Human-readable record | Machine-readable record |
 | --- | --- | --- |
+| v0.1.0 | [Verification](verification-v0.1.0.md) | [Release assets](https://github.com/qvost/uncede/releases/tag/v0.1.0) |
+| local release12 | [Verification](verification-release12.md) | [JSON](verification-release12.json) |
 | release11 | [Verification](verification-release11.md) | [JSON](verification-release11.json) |
 | release10 | [Verification](verification-release10.md) | [JSON](verification-release10.json) |
 | release09 | [Verification](verification.md) | Not included |
 
-The historical records retain exact claims, digests, commands, and limits. They include local evidence paths under `.uncede-work/`. Raw native captures, private receipts, runtime state, credentials, and compiled binaries are not distributed with the repository. Those paths will not resolve in a clean clone. The December 5 HTML review report and screenshots are also not distributed.
+The records retain exact claims, digests, commands, and limits. They include local evidence paths under `.uncede-work/`. Raw native captures, private receipts, runtime state, credentials, and compiled binaries are not distributed with the repository. Those paths will not resolve in a clean clone. The December 5 HTML review report and screenshots are also not distributed.
 
 Use your own authorized disposable source and destination scopes and fresh output directories to reproduce a run. A digest establishes byte identity. It does not authenticate the source service or substitute for the unavailable raw evidence.
