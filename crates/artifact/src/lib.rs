@@ -96,7 +96,9 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
             "artifact is not a regular file within the size bound".into(),
         ));
     }
-    let mut bytes = Vec::new();
+    // The size bound was checked above, so the declared length is safe to
+    // reserve. Without the hint read_to_end grows and copies the whole object.
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
@@ -182,6 +184,16 @@ impl ObjectStore {
         let digest = Digest::of(bytes);
         let dir = self.root.join("objects");
         let path = dir.join(digest.as_str());
+        match self.read(&digest) {
+            Ok(_) => {
+                // A concurrent publisher may have linked the durable file but
+                // not yet synced its directory entry.
+                fs::File::open(&dir)?.sync_all()?;
+                return Ok(digest);
+            }
+            Err(ArtifactError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         if !publish_new(&path, bytes)? {
             self.read(&digest)?;
         }
@@ -302,6 +314,17 @@ pub struct CaptureManifest {
 
 impl CaptureManifest {
     pub fn validate(&self, store: &ObjectStore) -> Result<()> {
+        self.validate_with_body(|digest| store.read(digest).map(|_| ()))
+    }
+
+    /// Validate the envelope while the caller verifies each referenced body.
+    /// A caller may retain those verified bytes for the rest of the operation.
+    /// The callback must read and verify each digest, or reuse a body verified
+    /// earlier in the same operation. Use `validate` for store-backed validation.
+    pub fn validate_with_body(
+        &self,
+        mut verify_body: impl FnMut(&Digest) -> Result<()>,
+    ) -> Result<()> {
         if self.format_version != FORMAT_VERSION
             || self.scope.instance.is_empty()
             || self.scope.data_sources.is_empty()
@@ -325,7 +348,7 @@ impl CaptureManifest {
             if !(100..=599).contains(&receipt.response.status) {
                 return Err(ArtifactError::Invalid("invalid HTTP status".into()));
             }
-            store.read(&receipt.response.body)?;
+            verify_body(&receipt.response.body)?;
             for header in receipt
                 .request
                 .headers
@@ -701,6 +724,41 @@ mod tests {
             store.read(&digest),
             Err(ArtifactError::Integrity { .. })
         ));
+        assert!(matches!(
+            store.put(b"original observation"),
+            Err(ArtifactError::Integrity { .. })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_duplicate_publication_keeps_one_verified_object() {
+        let root = std::env::temp_dir().join(format!(
+            "uncede-artifact-concurrent-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ObjectStore::new(root)
+                        .put(b"shared immutable body")
+                        .unwrap()
+                })
+            })
+            .collect();
+        let digests: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert!(digests.windows(2).all(|pair| pair[0] == pair[1]));
+        let store = ObjectStore::new(&root);
+        assert_eq!(store.read(&digests[0]).unwrap(), b"shared immutable body");
+        assert_eq!(fs::read_dir(root.join("objects")).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

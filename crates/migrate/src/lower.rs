@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uncede_artifact::{
     BehaviorContract, BehaviorProfile, CaptureManifest, Digest, Disposition, Edit, ObjectStore,
-    ObservationKind, PropertyMapping, Query, RowMapping, Scenario, TableMapping, TraceStep,
+    ObservationKind, ObservationReceipt, PropertyMapping, Query, RowMapping, Scenario,
+    TableMapping, TraceStep,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,16 +106,49 @@ struct Property {
     raw: Value,
 }
 
-struct SourceTable {
+struct SourceTable<'a> {
     id: String,
     name: String,
     properties: Vec<Property>,
-    rows: BTreeMap<String, Value>,
+    rows: BTreeMap<String, &'a Value>,
 }
 
-struct DecodedCapture {
-    tables: Vec<SourceTable>,
+struct DecodedCapture<'a> {
+    tables: Vec<SourceTable<'a>>,
     blockers: Vec<String>,
+}
+
+type CaptureBodies = BTreeMap<Digest, Value>;
+type PropertyReceipts<'a> = BTreeMap<(&'a str, &'a str, &'a str), Vec<&'a ObservationReceipt>>;
+
+fn body<'a>(bodies: &'a CaptureBodies, receipt: &ObservationReceipt) -> Result<&'a Value> {
+    bodies
+        .get(&receipt.response.body)
+        .context("observation body was not verified for this lowering operation")
+}
+
+fn property_receipts(capture: &CaptureManifest) -> PropertyReceipts<'_> {
+    let mut indexed = PropertyReceipts::new();
+    for receipt in &capture.observations {
+        if !(200..300).contains(&receipt.response.status) {
+            continue;
+        }
+        if let ObservationKind::Property {
+            data_source,
+            page,
+            property,
+        } = &receipt.kind
+        {
+            indexed
+                .entry((data_source.as_str(), page.as_str(), property.as_str()))
+                .or_default()
+                .push(receipt);
+        }
+    }
+    for receipts in indexed.values_mut() {
+        receipts.sort_by_key(|r| r.enumeration.as_ref().map(|e| e.ordinal).unwrap_or(0));
+    }
+    indexed
 }
 
 fn required_property(contract: &BehaviorContract, table: &str, property: &str) -> bool {
@@ -269,8 +303,8 @@ fn identifier(name: &str, used: &mut BTreeSet<String>, index: usize) -> String {
 }
 
 fn complete_series(
-    receipts: &[&uncede_artifact::ObservationReceipt],
-    store: &ObjectStore,
+    receipts: &[&ObservationReceipt],
+    bodies: &CaptureBodies,
 ) -> Result<Vec<String>> {
     let mut gaps = Vec::new();
     if receipts.is_empty() {
@@ -283,7 +317,7 @@ fn complete_series(
             (200..300).contains(&receipt.response.status),
             "row observation failed"
         );
-        let body: Value = store.read_json(&receipt.response.body)?;
+        let body = body(bodies, receipt)?;
         if let Some(status) = body.get("request_status")
             && status.get("type").and_then(Value::as_str) != Some("complete")
         {
@@ -394,10 +428,11 @@ pub(crate) fn reference_insert_order(tables: &[PlannedTable]) -> Result<Vec<usiz
     Ok(order)
 }
 
-fn decode(store: &ObjectStore, capture: &CaptureManifest) -> Result<DecodedCapture> {
-    let mut tables = Vec::new();
-    let mut blockers = Vec::new();
-    let mut all_ids = BTreeSet::new();
+fn decode_bodies(
+    capture: &CaptureManifest,
+    mut verified: BTreeMap<Digest, Vec<u8>>,
+) -> Result<CaptureBodies> {
+    let mut bodies = CaptureBodies::new();
     let selected: BTreeSet<_> = capture.scope.data_sources.iter().collect();
     ensure!(
         selected.len() == capture.scope.data_sources.len(),
@@ -418,8 +453,20 @@ fn decode(store: &ObjectStore, capture: &CaptureManifest) -> Result<DecodedCaptu
             "capture observation is outside selected source identities"
         );
         // A legitimate observation gap cannot hide malformed or corrupt evidence.
-        let _: Value = store.read_json(&receipt.response.body)?;
+        if let Some(bytes) = verified.remove(&receipt.response.body) {
+            bodies.insert(
+                receipt.response.body.clone(),
+                serde_json::from_slice(&bytes).map_err(uncede_artifact::ArtifactError::from)?,
+            );
+        }
     }
+    Ok(bodies)
+}
+
+fn decode<'a>(capture: &CaptureManifest, bodies: &'a CaptureBodies) -> Result<DecodedCapture<'a>> {
+    let mut tables = Vec::new();
+    let mut blockers = Vec::new();
+    let mut all_ids = BTreeSet::new();
     for id in &capture.scope.data_sources {
         let schema_attempts: Vec<_> = capture
             .observations
@@ -449,22 +496,21 @@ fn decode(store: &ObjectStore, capture: &CaptureManifest) -> Result<DecodedCaptu
                 }
             ));
         }
-        let mut selected = None;
+        let mut selected: Option<&Value> = None;
         let mut properties = Vec::new();
         for receipt in schemas {
-            let body: Value = store.read_json(&receipt.response.body)?;
+            let body = body(bodies, receipt)?;
             ensure!(
                 body.get("id").and_then(Value::as_str) == Some(id),
                 "schema identity mismatch"
             );
-            if let Some(previous) = &selected {
-                let previous: &Value = previous;
-                if previous.get("properties") != body.get("properties") {
-                    blockers.push(format!(
-                        "source {id} schema changed during capture at {}",
-                        receipt.id
-                    ));
-                }
+            if let Some(previous) = selected
+                && previous.get("properties") != body.get("properties")
+            {
+                blockers.push(format!(
+                    "source {id} schema changed during capture at {}",
+                    receipt.id
+                ));
             }
             properties.clear();
             let mut property_ids = BTreeSet::new();
@@ -510,12 +556,12 @@ fn decode(store: &ObjectStore, capture: &CaptureManifest) -> Result<DecodedCaptu
             })
             .collect();
         receipts.sort_by_key(|r| r.enumeration.as_ref().map(|e| e.ordinal).unwrap_or(0));
-        for gap in complete_series(&receipts, store)? {
+        for gap in complete_series(&receipts, bodies)? {
             blockers.push(format!("source {id}: {gap}"));
         }
         let mut rows = BTreeMap::new();
         for receipt in receipts {
-            let body: Value = store.read_json(&receipt.response.body)?;
+            let body = body(bodies, receipt)?;
             for row in body
                 .get("results")
                 .and_then(Value::as_array)
@@ -536,7 +582,7 @@ fn decode(store: &ObjectStore, capture: &CaptureManifest) -> Result<DecodedCaptu
                         == Some(id),
                     "record parent identity is absent or belongs to a different data source"
                 );
-                rows.insert(row_id, row.clone());
+                rows.insert(row_id, row);
             }
         }
         ensure!(
@@ -563,8 +609,8 @@ fn decode(store: &ObjectStore, capture: &CaptureManifest) -> Result<DecodedCaptu
 }
 
 fn relation_targets(
-    store: &ObjectStore,
-    capture: &CaptureManifest,
+    bodies: &CaptureBodies,
+    indexed: &PropertyReceipts<'_>,
     table: &str,
     row: &str,
     property: &str,
@@ -586,18 +632,19 @@ fn relation_targets(
                 .context("invalid relation ID")
         })
         .collect::<Result<_>>()?;
-    let mut receipts: Vec<_> = capture.observations.iter().filter(|r| (200..300).contains(&r.response.status)).filter(|r|matches!(&r.kind,
-        ObservationKind::Property {data_source,page,property:p} if data_source==table && page==row && p==property)).collect();
+    let receipts = indexed
+        .get(&(table, row, property))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let inline_complete = raw.get("has_more").and_then(Value::as_bool) == Some(false);
     if receipts.is_empty() && inline_complete {
         return Ok(inline);
     }
-    receipts.sort_by_key(|r| r.enumeration.as_ref().map(|e| e.ordinal).unwrap_or(0));
-    let gaps = complete_series(&receipts, store)?;
+    let gaps = complete_series(receipts, bodies)?;
     ensure!(gaps.is_empty(), "{}", gaps.join("; "));
     let mut targets = Vec::new();
     for receipt in receipts {
-        let body: Value = store.read_json(&receipt.response.body)?;
+        let body = body(bodies, receipt)?;
         for item in body
             .get("results")
             .and_then(Value::as_array)
@@ -633,12 +680,20 @@ pub fn lower(
     destination_row_order: DestinationRowOrder,
 ) -> Result<Plan> {
     let capture: CaptureManifest = store.read_json(&capture_ref)?;
-    capture.validate(store)?;
+    let mut verified = BTreeMap::new();
+    capture.validate_with_body(|digest| {
+        if let std::collections::btree_map::Entry::Vacant(entry) = verified.entry(digest.clone()) {
+            entry.insert(store.read(digest)?);
+        }
+        Ok(())
+    })?;
     ensure!(
         contract.capture == capture_ref && contract.format_version == 1,
         "contract does not bind this capture"
     );
-    let decoded = decode(store, &capture)?;
+    let bodies = decode_bodies(&capture, verified)?;
+    let decoded = decode(&capture, &bodies)?;
+    let indexed_properties = property_receipts(&capture);
     let executable = std::fs::read(std::env::current_exe()?)
         .context("cannot bind assessment to the current executable build")?;
     let mut plan = Plan {
@@ -692,16 +747,22 @@ pub fn lower(
         .enumerate()
         .map(|(i, t)| (t.id.clone(), identifier(&t.name, &mut used, i + 1)))
         .collect();
-    let row_ids: BTreeMap<_, _> = sources
+    let row_ids: BTreeMap<&str, BTreeMap<&str, i64>> = sources
         .iter()
-        .flat_map(|t| {
-            t.rows.keys().enumerate().map(|(i, id)| {
-                let row = match destination_row_order {
-                    DestinationRowOrder::SourceId => i + 1,
-                    DestinationRowOrder::ReverseSourceId => t.rows.len() - i,
-                };
-                ((t.id.clone(), id.clone()), row as i64)
-            })
+        .map(|t| {
+            let rows = t
+                .rows
+                .keys()
+                .enumerate()
+                .map(|(i, id)| {
+                    let row = match destination_row_order {
+                        DestinationRowOrder::SourceId => i + 1,
+                        DestinationRowOrder::ReverseSourceId => t.rows.len() - i,
+                    };
+                    (id.as_str(), row as i64)
+                })
+                .collect();
+            (t.id.as_str(), rows)
         })
         .collect();
     for source in &sources {
@@ -721,7 +782,7 @@ pub fn lower(
                     .keys()
                     .map(|id| RowMapping {
                         source_record: id.clone(),
-                        destination_row: row_ids[&(source.id.clone(), id.clone())],
+                        destination_row: row_ids[source.id.as_str()][id.as_str()],
                     })
                     .collect(),
             },
@@ -730,14 +791,16 @@ pub fn lower(
                 label: "Source record ID".into(),
                 kind: ColumnKind::Text,
             }],
-            rows: Vec::new(),
+            rows: source
+                .rows
+                .keys()
+                .map(|id| DesiredRow {
+                    id: row_ids[source.id.as_str()][id.as_str()],
+                    fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                })
+                .collect(),
         };
-        let mut values: BTreeMap<String, BTreeMap<String, Value>> = source
-            .rows
-            .keys()
-            .map(|id| (id.clone(), BTreeMap::new()))
-            .collect();
-        let mut references = values.clone();
         for property in &source.properties {
             let column = columns[&property.id].clone();
             let mut disposition = Disposition::Native;
@@ -761,12 +824,12 @@ pub fn lower(
                         let target_table = table_ids
                             .get(target)
                             .context("relation target is outside captured scope")?;
-                        for (id, row) in &source.rows {
+                        for ((id, row), desired) in source.rows.iter().zip(&mut table.rows) {
                             let raw =
                                 field(row, &property.id).context("relation value is unobserved")?;
                             let targets = relation_targets(
-                                store,
-                                &capture,
+                                &bodies,
+                                &indexed_properties,
                                 &source.id,
                                 id,
                                 &property.id,
@@ -779,10 +842,9 @@ pub fn lower(
                                         "multi-reference relation is outside v0"
                                     );
                                     json!(match targets.first() {
-                                        Some(id) =>
-                                            *row_ids.get(&(target.to_owned(), id.clone())).context(
-                                                "relation target is unobserved or inaccessible"
-                                            )?,
+                                        Some(id) => *row_ids[target].get(id.as_str()).context(
+                                            "relation target is unobserved or inaccessible"
+                                        )?,
                                         None => 0,
                                     })
                                 }
@@ -796,15 +858,14 @@ pub fn lower(
                                         distinct.len() == targets.len(),
                                         "duplicate relation identity"
                                     );
-                                    let mut rows =
-                                        targets
-                                            .iter()
-                                            .map(|id| {
-                                                row_ids
-                                        .get(&(target.to_owned(), id.clone())).copied()
-                                        .context("relation target is unobserved or inaccessible")
-                                            })
-                                            .collect::<Result<Vec<_>>>()?;
+                                    let mut rows = targets
+                                        .iter()
+                                        .map(|id| {
+                                            row_ids[target].get(id.as_str()).copied().context(
+                                                "relation target is unobserved or inaccessible",
+                                            )
+                                        })
+                                        .collect::<Result<Vec<_>>>()?;
                                     rows.sort_unstable();
                                     if rows.is_empty() {
                                         Value::Null
@@ -815,10 +876,7 @@ pub fn lower(
                                     }
                                 }
                             };
-                            references
-                                .get_mut(id)
-                                .unwrap()
-                                .insert(column.clone(), value);
+                            desired.references.insert(column.clone(), value);
                         }
                         match contract.behavior_profile {
                             BehaviorProfile::LegacyV0 => ColumnKind::Reference {
@@ -865,7 +923,7 @@ pub fn lower(
                             }
                         } else if materialize {
                             let mut kind = None;
-                            for (id, row) in &source.rows {
+                            for (row, desired) in source.rows.values().zip(&mut table.rows) {
                                 let value = formula_value(
                                     field(row, &property.id)
                                         .context("formula result is unobserved")?,
@@ -882,7 +940,7 @@ pub fn lower(
                                     "mixed materialized formula result types"
                                 );
                                 kind = Some(current);
-                                values.get_mut(id).unwrap().insert(column.clone(), value);
+                                desired.fields.insert(column.clone(), value);
                             }
                             disposition=Disposition::Materialized{reason:"explicitly retained captured result; no recalculation preservation claim".into()};
                             kind.unwrap_or(ColumnKind::Numeric)
@@ -896,8 +954,8 @@ pub fn lower(
                     property.kind.as_str(),
                     "title" | "rich_text" | "number" | "checkbox"
                 ) {
-                    for (id, row) in &source.rows {
-                        values.get_mut(id).unwrap().insert(
+                    for (row, desired) in source.rows.values().zip(&mut table.rows) {
+                        desired.fields.insert(
                             column.clone(),
                             scalar(
                                 field(row, &property.id).context("property value is unobserved")?,
@@ -921,11 +979,9 @@ pub fn lower(
                         plan.blockers.push(reason.clone());
                     }
                     disposition = Disposition::Omitted { reason };
-                    for row in values.values_mut() {
-                        row.remove(&column);
-                    }
-                    for row in references.values_mut() {
-                        row.remove(&column);
+                    for row in &mut table.rows {
+                        row.fields.remove(&column);
+                        row.references.remove(&column);
                     }
                 }
             }
@@ -935,13 +991,8 @@ pub fn lower(
                 disposition,
             });
         }
-        for (id, mut fields) in values {
-            fields.insert("UncedeSourceId".into(), json!(id));
-            table.rows.push(DesiredRow {
-                id: row_ids[&(source.id.clone(), id.clone())],
-                fields,
-                references: references.remove(&id).unwrap_or_default(),
-            });
+        for (id, row) in source.rows.keys().zip(&mut table.rows) {
+            row.fields.insert("UncedeSourceId".into(), json!(id));
         }
         plan.tables.push(table);
     }
@@ -956,6 +1007,185 @@ pub fn lower(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failed_observation(bytes: &[u8]) -> (ObjectStore, Digest, BehaviorContract, Digest) {
+        let store = ObjectStore::new(
+            std::env::temp_dir().join(format!("uncede-lower-{}", uuid::Uuid::new_v4())),
+        );
+        let response = store.put(bytes).unwrap();
+        let capture: CaptureManifest = serde_json::from_value(json!({
+            "format_version":1,"origin":"synthetic","api_version":"fixture",
+            "scope":{"instance":"fixture","data_sources":["source"]},
+            "interval":{"started_ms":0,"finished_ms":1},"parent":null,
+            "observations":[{
+                "id":"failed-access","kind":{"type":"access","data_source":"source"},
+                "observed_ms":0,
+                "request":{"method":"GET","path":"fixture","body":null},
+                "response":{"status":403,"body":response},"enumeration":null
+            }]
+        }))
+        .unwrap();
+        let capture_ref = store.put_json(&capture).unwrap();
+        let contract = BehaviorContract {
+            format_version: 1,
+            capture: capture_ref.clone(),
+            behavior_profile: Default::default(),
+            obligations: vec![],
+            inventory: vec![],
+            inputs: Default::default(),
+        };
+        (store, capture_ref, contract, response)
+    }
+
+    #[test]
+    fn lowering_rechecks_failed_observation_integrity_between_operations() {
+        let (store, capture, contract, response) = failed_observation(br#"{"error":"denied"}"#);
+        let contract_ref = store.put_json(&contract).unwrap();
+        assert!(
+            lower(
+                &store,
+                capture.clone(),
+                contract_ref.clone(),
+                &contract,
+                false,
+                DestinationRowOrder::SourceId,
+            )
+            .is_ok()
+        );
+        std::fs::write(
+            store.root().join("objects").join(response.as_str()),
+            br#"{"error":"changed"}"#,
+        )
+        .unwrap();
+        let error = lower(
+            &store,
+            capture,
+            contract_ref,
+            &contract,
+            false,
+            DestinationRowOrder::SourceId,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("has digest"), "{error}");
+        std::fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn malformed_failed_observations_remain_fatal() {
+        let (store, capture, contract, _) = failed_observation(b"not JSON");
+        let error = lower(
+            &store,
+            capture,
+            Digest::of(b"contract"),
+            &contract,
+            false,
+            DestinationRowOrder::SourceId,
+        )
+        .unwrap_err();
+        assert!(error.to_string().starts_with("invalid JSON:"), "{error}");
+        std::fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn repeated_body_does_not_skip_observation_scope_checks() {
+        let (store, capture, _, response) = failed_observation(br#"{"error":"denied"}"#);
+        let mut manifest: CaptureManifest = store.read_json(&capture).unwrap();
+        let mut repeated = manifest.observations[0].clone();
+        repeated.id = "outside-scope".into();
+        repeated.kind = ObservationKind::Access {
+            data_source: "other-source".into(),
+        };
+        manifest.observations.push(repeated);
+        let verified = BTreeMap::from([(response.clone(), store.read(&response).unwrap())]);
+        let error = decode_bodies(&manifest, verified).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("outside selected source identities")
+        );
+        std::fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn complete_inline_relation_still_checks_property_evidence() {
+        let (store, capture, _, _) = failed_observation(br#"{"error":"denied"}"#);
+        let mut manifest: CaptureManifest = store.read_json(&capture).unwrap();
+        let response = json!({"has_more":false,"results":[{"relation":{"id":"different"}}]});
+        let digest = Digest::of(&serde_json::to_vec(&response).unwrap());
+        let receipt = &mut manifest.observations[0];
+        receipt.kind = ObservationKind::Property {
+            data_source: "source".into(),
+            page: "page".into(),
+            property: "property".into(),
+        };
+        receipt.response.status = 200;
+        receipt.response.body = digest.clone();
+        let bodies = BTreeMap::from([(digest, response)]);
+        let inline = json!({"type":"relation","has_more":false,"relation":[{"id":"original"}]});
+        let error = relation_targets(
+            &bodies,
+            &property_receipts(&manifest),
+            "source",
+            "page",
+            "property",
+            &inline,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("conflict with captured row"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn indexed_property_pages_preserve_ordinal_order_and_failed_attempt_filter() {
+        let (store, capture, _, _) = failed_observation(br#"{"error":"denied"}"#);
+        let mut manifest: CaptureManifest = store.read_json(&capture).unwrap();
+        let template = manifest.observations[0].clone();
+        manifest.observations.clear();
+        let mut bodies = CaptureBodies::new();
+        for ordinal in [1, 0] {
+            let response = json!({
+                "has_more":ordinal == 0,
+                "results":[{"relation":{"id":format!("target-{ordinal}")}}]
+            });
+            let digest = Digest::of(&serde_json::to_vec(&response).unwrap());
+            let mut receipt = template.clone();
+            receipt.id = format!("page-{ordinal}");
+            receipt.kind = ObservationKind::Property {
+                data_source: "source".into(),
+                page: "page".into(),
+                property: "property".into(),
+            };
+            receipt.response.status = 200;
+            receipt.response.body = digest.clone();
+            receipt.enumeration = Some(uncede_artifact::EnumerationReceipt {
+                series: "property".into(),
+                ordinal,
+                has_more: ordinal == 0,
+                next_receipt: (ordinal == 0).then(|| "page-1".into()),
+            });
+            bodies.insert(digest, response);
+            manifest.observations.push(receipt);
+        }
+        let mut failed = manifest.observations[0].clone();
+        failed.id = "failed-attempt".into();
+        failed.response.status = 429;
+        manifest.observations.push(failed);
+        let targets = relation_targets(
+            &bodies,
+            &property_receipts(&manifest),
+            "source",
+            "page",
+            "property",
+            &json!({"type":"relation","has_more":true,"relation":[{"id":"target-0"}]}),
+        )
+        .unwrap();
+        assert_eq!(targets, ["target-0", "target-1"]);
+        std::fs::remove_dir_all(store.root()).unwrap();
+    }
+
     #[test]
     fn restricted_parser_never_emits_source_code() {
         assert_eq!(

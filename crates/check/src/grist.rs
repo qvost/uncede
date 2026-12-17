@@ -227,7 +227,7 @@ impl GristReadConnection {
             );
             let records = self.records(store, document, table, &mut receipts, behavior);
             match (columns, records) {
-                (Ok(columns), Ok(records)) => match ObservedTable::parse(&columns, &records) {
+                (Ok(columns), Ok(records)) => match ObservedTable::parse(&columns, records) {
                     Ok(actual) => {
                         tables.insert(table.clone(), actual);
                     }
@@ -283,7 +283,7 @@ pub(crate) struct ObservedTable {
 }
 
 impl ObservedTable {
-    fn parse(columns: &Value, records: &Value) -> Result<Self> {
+    fn parse(columns: &Value, mut records: Value) -> Result<Self> {
         let mut result = Self {
             columns: BTreeMap::new(),
             rows: BTreeMap::new(),
@@ -321,8 +321,8 @@ impl ObservedTable {
             );
         }
         for record in records
-            .get("records")
-            .and_then(Value::as_array)
+            .get_mut("records")
+            .and_then(Value::as_array_mut)
             .context("record list absent")?
         {
             let id = record
@@ -330,11 +330,11 @@ impl ObservedTable {
                 .and_then(Value::as_i64)
                 .context("native row ID is not an integer")?;
             let fields = record
-                .get("fields")
-                .and_then(Value::as_object)
+                .get_mut("fields")
+                .and_then(Value::as_object_mut)
+                .map(std::mem::take)
                 .context("native record fields absent")?
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .into_iter()
                 .collect();
             ensure!(
                 id > 0 && result.rows.insert(id, fields).is_none(),
@@ -471,6 +471,31 @@ fn verify_owner_only(profile: &Value, access: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owned_records_preserve_typed_fields_and_reject_invalid_rows() {
+        let columns = json!({"columns": [{"id": "Value", "fields": {
+            "type": "Any", "isFormula": false, "formula": ""
+        }}]});
+        let fields = json!({"Value": ["L", 9007199254740993_u64, null, {"text": "日本語"}]});
+        let table = ObservedTable::parse(
+            &columns,
+            json!({"records": [
+                {"id": 1, "fields": fields}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&table.rows[&1]).unwrap(), fields);
+        for records in [
+            json!({"records": [{"id": 1, "fields": {}}, {"id": 1, "fields": {}}]}),
+            json!({"records": [{"id": 0, "fields": {}}]}),
+            json!({"records": [{"id": 1, "fields": null}]}),
+            json!({"records": [{"id": 1.5, "fields": {}}]}),
+            json!({"records": null}),
+        ] {
+            assert!(ObservedTable::parse(&columns, records).is_err());
+        }
+    }
+
     #[test]
     fn inherited_and_anonymous_access_cannot_pass_owner_restriction() {
         let profile = json!({"id": 1});

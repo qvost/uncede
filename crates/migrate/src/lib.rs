@@ -60,17 +60,19 @@ pub fn assess_frozen_with_allocation(
     contract: &BehaviorContract,
     destination_row_order: DestinationRowOrder,
 ) -> Result<Assessment> {
+    let contract_bytes = serde_json::to_vec(contract)?;
     ensure!(
-        Digest::of(&serde_json::to_vec(contract)?) == request.contract,
+        Digest::of(&contract_bytes) == request.contract,
         "supplied contract differs from its digest"
     );
     let source = ObjectStore::new(&request.capture_store);
     let store = ObjectStore::new(&request.output);
     copy_capture_graph(&source, &store, &request.capture)?;
     ensure!(
-        store.put_json(contract)? == request.contract,
+        store.put(&contract_bytes)? == request.contract,
         "stored contract differs from its supplied digest"
     );
+    drop(contract_bytes);
     let plan = lower::lower(
         &store,
         request.capture.clone(),
@@ -447,14 +449,21 @@ fn copy_capture_graph(
 ) -> Result<()> {
     let mut pending = vec![root.clone()];
     let mut seen = BTreeSet::new();
+    let mut copied_bodies = BTreeSet::new();
     while let Some(digest) = pending.pop() {
         ensure!(seen.insert(digest.clone()), "capture ancestry cycle");
-        let capture: CaptureManifest = source.read_json(&digest)?;
-        capture.validate(source)?;
-        for receipt in &capture.observations {
-            destination.copy_object_from(source, &receipt.response.body)?;
-        }
-        destination.copy_object_from(source, &digest)?;
+        let bytes = source.read(&digest)?;
+        let capture: CaptureManifest = serde_json::from_slice(&bytes)?;
+        // Reuse each verified body across receipts and ancestors in this copy.
+        // A new traversal verifies it again, including when destination == source.
+        capture.validate_with_body(|body| {
+            if !copied_bodies.contains(body) {
+                destination.put(&source.read(body)?)?;
+                copied_bodies.insert(body.clone());
+            }
+            Ok(())
+        })?;
+        destination.put(&bytes)?;
         if let Some(parent) = capture.parent {
             pending.push(parent);
         }
@@ -532,3 +541,85 @@ mod protocol_tests;
 
 #[cfg(test)]
 mod assessment_tests;
+
+#[cfg(test)]
+mod capture_graph_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn capture(store: &ObjectStore, body: &Digest, parent: Option<Digest>) -> Digest {
+        let receipt = |id: &str| {
+            json!({
+                "id": id,
+                "kind": {"type": "rows", "data_source": "source"},
+                "observed_ms": 1,
+                "request": {"method": "POST", "path": "/query", "body": null},
+                "response": {"status": 200, "body": body},
+                "enumeration": null
+            })
+        };
+        let manifest: CaptureManifest = serde_json::from_value(json!({
+            "format_version": 1,
+            "origin": "synthetic",
+            "api_version": "test",
+            "scope": {"instance": "test", "data_sources": ["source"]},
+            "interval": {"started_ms": 1, "finished_ms": 1},
+            "observations": [receipt("one"), receipt("two")],
+            "parent": parent
+        }))
+        .unwrap();
+        store.put_json(&manifest).unwrap()
+    }
+
+    #[test]
+    fn shared_bodies_copy_with_complete_ancestry_and_reverify_on_each_operation() {
+        let directory = std::env::temp_dir().join(format!("uncede-graph-{}", uuid::Uuid::new_v4()));
+        let source = ObjectStore::new(directory.join("source"));
+        let destination = ObjectStore::new(directory.join("destination"));
+        let body = source.put(b"shared response").unwrap();
+        let parent = capture(&source, &body, None);
+        let child = capture(&source, &body, Some(parent.clone()));
+
+        copy_capture_graph(&source, &destination, &child).unwrap();
+        let actual: BTreeSet<_> = fs::read_dir(destination.root().join("objects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let expected: BTreeSet<_> = [&body, &parent, &child]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(destination.read(&body).unwrap(), b"shared response");
+
+        let destination_body = destination.root().join("objects").join(body.as_str());
+        fs::write(&destination_body, b"corrupt destination").unwrap();
+        assert!(copy_capture_graph(&source, &destination, &child).is_err());
+        fs::write(&destination_body, b"shared response").unwrap();
+        fs::write(
+            source.root().join("objects").join(body.as_str()),
+            b"corrupt source",
+        )
+        .unwrap();
+        assert!(copy_capture_graph(&source, &destination, &child).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shared_body_does_not_skip_later_receipt_envelope_validation() {
+        let directory = std::env::temp_dir().join(format!("uncede-graph-{}", uuid::Uuid::new_v4()));
+        let source = ObjectStore::new(directory.join("source"));
+        let destination = ObjectStore::new(directory.join("destination"));
+        let body = source.put(b"shared response").unwrap();
+        let root = capture(&source, &body, None);
+        let mut manifest: CaptureManifest = source.read_json(&root).unwrap();
+        manifest.observations[1]
+            .response
+            .headers
+            .insert("Authorization".into(), "test".into());
+        let invalid = source.put_json(&manifest).unwrap();
+        assert!(copy_capture_graph(&source, &destination, &invalid).is_err());
+        assert!(destination.read(&invalid).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

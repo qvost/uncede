@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use uncede_artifact::*;
 
 pub use grist::GristReadConnection;
@@ -100,58 +101,88 @@ struct NormalizedFinding {
     result: usize,
 }
 
-impl EvaluatedCandidate {
-    fn header(&self) -> EvaluationHeader {
-        EvaluationHeader {
-            format_version: self.format_version,
-            capture: self.capture.clone(),
-            contract: self.contract.clone(),
-            candidate: self.candidate.clone(),
-            behavior_profile: self.behavior_profile,
-            destination: self.destination.clone(),
-            source_origin: self.source_origin.clone(),
-            checked_started_ms: self.checked_started_ms,
-            checked_finished_ms: self.checked_finished_ms,
-            state_before: self.state_before.clone(),
-            state_after: self.state_after.clone(),
-            verdict: self.verdict,
-            limitations: self.limitations.clone(),
-            checker_build: self.checker_build.clone(),
-        }
-    }
+// Field order matches the key-sorted objects in the persisted dictionary encoding.
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct BorrowedFindingResult<'a> {
+    detail: &'a str,
+    evidence: &'a [Digest],
+    status: FindingStatus,
+}
 
+#[derive(Serialize)]
+struct BorrowedNormalizedFinding<'a> {
+    obligation: &'a str,
+    result: usize,
+}
+
+struct PersistedEvaluation<'a> {
+    report: &'a EvaluatedCandidate,
+    finding_results: Vec<BorrowedFindingResult<'a>>,
+    findings: Vec<BorrowedNormalizedFinding<'a>>,
+}
+
+impl Serialize for PersistedEvaluation<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let report = self.report;
+        let mut map = serializer.serialize_map(Some(if report.behavior_profile.is_legacy() {
+            17
+        } else {
+            18
+        }))?;
+        // Preserve historical canonical bytes without constructing an intermediate Value tree.
+        if !report.behavior_profile.is_legacy() {
+            map.serialize_entry("behavior_profile", &report.behavior_profile)?;
+        }
+        map.serialize_entry("candidate", &report.candidate)?;
+        map.serialize_entry("capture", &report.capture)?;
+        map.serialize_entry("checked_finished_ms", &report.checked_finished_ms)?;
+        map.serialize_entry("checked_started_ms", &report.checked_started_ms)?;
+        map.serialize_entry("checker_build", &report.checker_build)?;
+        map.serialize_entry("contract", &report.contract)?;
+        map.serialize_entry("destination", &report.destination)?;
+        map.serialize_entry("evaluation_encoding", "finding_dictionary_v1")?;
+        map.serialize_entry("finding_results", &self.finding_results)?;
+        map.serialize_entry("findings", &self.findings)?;
+        map.serialize_entry("format_version", &report.format_version)?;
+        map.serialize_entry("limitations", &report.limitations)?;
+        map.serialize_entry("source_origin", &report.source_origin)?;
+        map.serialize_entry("state_after", &report.state_after)?;
+        map.serialize_entry("state_before", &report.state_before)?;
+        map.serialize_entry("verdict", &report.verdict)?;
+        map.end()
+    }
+}
+
+impl EvaluatedCandidate {
     /// Persist repeated finding payloads once while keeping the public JSON output expanded.
     pub fn persist(&self, store: &ObjectStore) -> Result<Digest> {
-        let mut results = Vec::<FindingResult>::new();
-        let mut result_indices = BTreeMap::<FindingResult, usize>::new();
-        let mut findings = Vec::<NormalizedFinding>::with_capacity(self.findings.len());
+        let mut results = Vec::new();
+        let mut result_indices = BTreeMap::new();
+        let mut findings = Vec::with_capacity(self.findings.len());
         for finding in &self.findings {
-            let result = FindingResult {
+            let result = BorrowedFindingResult {
                 status: finding.status,
-                detail: finding.detail.clone(),
-                evidence: finding.evidence.clone(),
+                detail: &finding.detail,
+                evidence: &finding.evidence,
             };
-            let result = if let Some(index) = result_indices.get(&result) {
-                *index
-            } else {
+            let result = *result_indices.entry(result).or_insert_with(|| {
                 let index = results.len();
-                result_indices.insert(result.clone(), index);
                 results.push(result);
                 index
-            };
-            findings.push(NormalizedFinding {
-                obligation: finding.obligation.clone(),
+            });
+            findings.push(BorrowedNormalizedFinding {
+                obligation: &finding.obligation,
                 result,
             });
         }
-        let mut value = serde_json::to_value(self.header())?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("evaluation header did not serialize as an object"))?;
-        object.insert("evaluation_encoding".into(), "finding_dictionary_v1".into());
-        object.insert("finding_results".into(), serde_json::to_value(results)?);
-        object.insert("findings".into(), serde_json::to_value(findings)?);
-        Ok(store.put(&serde_json::to_vec(&value)?)?)
+        Ok(store.put_json(&PersistedEvaluation {
+            report: self,
+            finding_results: results,
+            findings,
+        })?)
     }
 }
 
@@ -187,8 +218,7 @@ impl<'de> Deserialize<'de> for EvaluatedCandidate {
     where
         D: Deserializer<'de>,
     {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let mut header_value = value.clone();
+        let mut header_value = serde_json::Value::deserialize(deserializer)?;
         let encoding = header_value
             .as_object_mut()
             .ok_or_else(|| serde::de::Error::custom("evaluation must be an object"))?
@@ -724,24 +754,71 @@ pub fn validate_finding_inventory<'a>(
     Ok(())
 }
 
+/// Compares a deterministic serialization stream against one retained byte
+/// buffer, without allocating a second full copy of the encoded value.
+struct ByteEqualityWriter<'a> {
+    expected: &'a [u8],
+    position: usize,
+    mismatch: bool,
+}
+
+impl<'a> ByteEqualityWriter<'a> {
+    fn new(expected: &'a [u8]) -> Self {
+        Self {
+            expected,
+            position: 0,
+            mismatch: false,
+        }
+    }
+
+    fn is_equal(&self) -> bool {
+        !self.mismatch && self.position == self.expected.len()
+    }
+}
+
+impl std::io::Write for ByteEqualityWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !self.mismatch {
+            let end = self.position.saturating_add(bytes.len());
+            if self.expected.get(self.position..end) == Some(bytes) {
+                self.position = end;
+            } else {
+                self.mismatch = true;
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Check original evidence and native destination reads. This never invokes migration.
 pub fn evaluate(request: EvaluateRequest<'_>) -> Result<EvaluatedCandidate> {
     let started = now_ms();
     obligation_ids(request.contract)?;
     let profile = request.contract.behavior_profile;
     let source = source::SourceData::read_with_profile(request.store, request.capture, profile)?;
-    let frozen =
-        freeze_source_with_profile(request.capture, &source, &request.contract.inputs, profile)?;
-    // Both values use the same serde field order; nested JSON maps are key-sorted.
-    // Comparing their serialized bytes preserves the full inventory check without
-    // building and traversing two intermediate Value trees.
-    let frozen_bytes = serde_json::to_vec(&frozen)?;
-    let contract_bytes = serde_json::to_vec(request.contract)?;
-    ensure!(
-        frozen_bytes == contract_bytes,
-        "contract differs from the complete independently frozen obligation inventory"
-    );
-    let contract_digest = Digest::of(&contract_bytes);
+    let contract_digest = {
+        let frozen = freeze_source_with_profile(
+            request.capture,
+            &source,
+            &request.contract.inputs,
+            profile,
+        )?;
+        // Compare exact serialized bytes without retaining a second contract buffer.
+        let contract_bytes = serde_json::to_vec(request.contract)?;
+        let mut comparison = ByteEqualityWriter::new(&contract_bytes);
+        serde_json::to_writer(&mut comparison, &frozen)?;
+        ensure!(
+            comparison.is_equal(),
+            "contract differs from the complete independently frozen obligation inventory"
+        );
+        // Release the frozen inventory before observing the destination.
+        drop(frozen);
+        Digest::of(&contract_bytes)
+    };
     ensure!(
         request.candidate.format_version == FORMAT_VERSION
             && request.candidate.capture == *request.capture
@@ -869,6 +946,7 @@ struct Correspondence<'a> {
     errors: BTreeMap<String, String>,
     gaps: BTreeMap<String, String>,
     identity_valid: bool,
+    identity_results: BTreeMap<String, OnceLock<(FindingStatus, String)>>,
 }
 
 impl<'a> Correspondence<'a> {
@@ -895,6 +973,11 @@ impl<'a> Correspondence<'a> {
             errors: BTreeMap::new(),
             gaps: BTreeMap::new(),
             identity_valid: false,
+            identity_results: source
+                .tables
+                .keys()
+                .map(|table| (table.clone(), OnceLock::new()))
+                .collect(),
         };
         let mut destination_tables = BTreeSet::new();
         for mapping in &candidate.tables {
@@ -1042,19 +1125,31 @@ impl<'a> Correspondence<'a> {
         record: &RecordRef,
         property: &str,
     ) -> Result<(&TableMapping, i64, &PropertyMapping)> {
-        if let Some(error) = self.errors.get(&record.data_source) {
+        self.cell_at(&record.data_source, &record.id, property)
+    }
+
+    fn cell_at(
+        &self,
+        table_id: &str,
+        record_id: &str,
+        property: &str,
+    ) -> Result<(&TableMapping, i64, &PropertyMapping)> {
+        if let Some(error) = self.errors.get(table_id) {
             bail!("{error}");
         }
         let table = self
             .tables
-            .get(&record.data_source)
+            .get(table_id)
             .context("source table has no destination correspondence")?;
         let row = self
-            .row_id(record)
+            .rows
+            .get(table_id)
+            .and_then(|rows| rows.get(record_id))
+            .copied()
             .context("source record has no unique destination row")?;
         let property = self
             .properties
-            .get(&record.data_source)
+            .get(table_id)
             .and_then(|p| p.get(property))
             .context("property has no destination column")?;
         Ok((table, row, property))
@@ -1110,10 +1205,28 @@ fn compare_snapshot(
             (record, property)
         }
     };
-    if let Some(gap) = map.gaps.get(&record.data_source) {
+    compare_field(
+        &record.data_source,
+        &record.id,
+        property,
+        source,
+        destination,
+        map,
+    )
+}
+
+fn compare_field(
+    table_id: &str,
+    record_id: &str,
+    property: &str,
+    source: &source::SourceData,
+    destination: &grist::ObservedDestination,
+    map: &Correspondence<'_>,
+) -> (FindingStatus, String) {
+    if let Some(gap) = map.gaps.get(table_id) {
         return unresolved(gap);
     }
-    let Some(source_table) = source.tables.get(&record.data_source) else {
+    let Some(source_table) = source.tables.get(table_id) else {
         return unresolved("source table was not observed");
     };
     if !source_table.gaps.is_empty() {
@@ -1121,7 +1234,7 @@ fn compare_snapshot(
     }
     let Some(field) = source_table
         .records
-        .get(&record.id)
+        .get(record_id)
         .and_then(|r| r.fields.get(property))
     else {
         return unresolved("source property was not observed; absence and null are not inferred");
@@ -1134,7 +1247,7 @@ fn compare_snapshot(
                 .unwrap_or_else(|| "source value is unavailable".into()),
         );
     };
-    let (table, row, mapping) = match map.cell(record, property) {
+    let (table, row, mapping) = match map.cell_at(table_id, record_id, property) {
         Ok(v) => v,
         Err(error) => return changed(error.to_string()),
     };
@@ -1237,6 +1350,51 @@ fn compare_snapshot(
     }
 }
 
+fn check_identity_coverage(
+    table_id: &str,
+    source: &source::SourceData,
+    destination: &grist::ObservedDestination,
+    map: &Correspondence<'_>,
+) -> (FindingStatus, String) {
+    if let Some(gap) = map.gaps.get(table_id) {
+        return unresolved(gap);
+    }
+    if let Some(error) = map.errors.get(table_id) {
+        return changed(error);
+    }
+    let Some(table) = source.tables.get(table_id) else {
+        return unresolved("source table unavailable");
+    };
+    if !table.gaps.is_empty() || !table.enumeration_complete {
+        return unresolved("captured source inventory is incomplete");
+    }
+    for record_id in table.records.keys() {
+        for property in table.properties.keys() {
+            if map.profile == BehaviorProfile::RefListV1
+                && !source::supported_kind(&table.properties[property].kind)
+            {
+                continue;
+            }
+            let result = compare_field(table_id, record_id, property, source, destination, map);
+            if result.0 == FindingStatus::Changed {
+                return changed(format!(
+                    "identity correspondence disagrees with actual values: {}",
+                    result.1
+                ));
+            }
+            if result.0 == FindingStatus::Unresolved {
+                return unresolved(format!(
+                    "identity correspondence cannot be fully validated: {}",
+                    result.1
+                ));
+            }
+        }
+    }
+    matched(
+        "bijection, row coverage, typed values and relation edges independently validate the proposed correspondence",
+    )
+}
+
 fn check_capability(
     feature: &str,
     data_source: Option<&str>,
@@ -1279,54 +1437,14 @@ fn check_capability(
         }
         "identity_coverage" => {
             let table_id = data_source.unwrap_or_default();
-            if let Some(gap) = map.gaps.get(table_id) {
-                return unresolved(gap);
+            // The cache belongs only to this independently observed immutable correspondence.
+            if let Some(result) = map.identity_results.get(table_id) {
+                result
+                    .get_or_init(|| check_identity_coverage(table_id, source, destination, map))
+                    .clone()
+            } else {
+                check_identity_coverage(table_id, source, destination, map)
             }
-            if let Some(error) = map.errors.get(table_id) {
-                return changed(error);
-            }
-            let Some(table) = source.tables.get(table_id) else {
-                return unresolved("source table unavailable");
-            };
-            if !table.gaps.is_empty() || !table.enumeration_complete {
-                return unresolved("captured source inventory is incomplete");
-            }
-            for record_id in table.records.keys() {
-                for property in table.properties.keys() {
-                    if map.profile == BehaviorProfile::RefListV1
-                        && !source::supported_kind(&table.properties[property].kind)
-                    {
-                        continue;
-                    }
-                    let result = compare_snapshot(
-                        &Query::Field {
-                            record: RecordRef {
-                                data_source: table_id.into(),
-                                id: record_id.clone(),
-                            },
-                            property: property.clone(),
-                        },
-                        source,
-                        destination,
-                        map,
-                    );
-                    if result.0 == FindingStatus::Changed {
-                        return changed(format!(
-                            "identity correspondence disagrees with actual values: {}",
-                            result.1
-                        ));
-                    }
-                    if result.0 == FindingStatus::Unresolved {
-                        return unresolved(format!(
-                            "identity correspondence cannot be fully validated: {}",
-                            result.1
-                        ));
-                    }
-                }
-            }
-            matched(
-                "bijection, row coverage, typed values and relation edges independently validate the proposed correspondence",
-            )
         }
         "native_numeric_formula" => {
             let Some(table_id) = data_source else {
@@ -1472,14 +1590,10 @@ fn reference_representation_counterexample(
     let mut record_anchors = 0;
     for record_id in source_table.records.keys() {
         for property_id in source_table.properties.keys().filter(|id| *id != property) {
-            if compare_snapshot(
-                &Query::Field {
-                    record: RecordRef {
-                        data_source: record.data_source.clone(),
-                        id: record_id.clone(),
-                    },
-                    property: property_id.clone(),
-                },
+            if compare_field(
+                &record.data_source,
+                record_id,
+                property_id,
                 source,
                 destination,
                 map,
@@ -1787,3 +1901,188 @@ mod reference_profile_tests;
 
 #[cfg(test)]
 mod evaluation_storage_tests;
+
+#[cfg(test)]
+mod identity_cache_tests {
+    use super::*;
+
+    #[test]
+    fn identity_results_preserve_failures_and_refresh_with_new_observations() {
+        let source = source::SourceData {
+            manifest: serde_json::from_value(json!({
+                "format_version": FORMAT_VERSION, "origin": "synthetic", "api_version": "test",
+                "scope": {"instance": "test", "data_sources": ["table"]},
+                "interval": {"started_ms": 0, "finished_ms": 0},
+                "observations": [], "parent": null
+            }))
+            .unwrap(),
+            tables: BTreeMap::from([(
+                "table".into(),
+                source::SourceTable {
+                    properties: BTreeMap::from([(
+                        "value".into(),
+                        source::SourceProperty {
+                            id: "value".into(),
+                            name: "Value".into(),
+                            kind: "number".into(),
+                            target: None,
+                            expression: None,
+                        },
+                    )]),
+                    records: BTreeMap::from([(
+                        "record".into(),
+                        source::SourceRecord {
+                            fields: BTreeMap::from([(
+                                "value".into(),
+                                source::FieldObservation {
+                                    value: Some(source::SourceValue::Scalar(json!(7))),
+                                    gap: None,
+                                    partial_reference_members: None,
+                                },
+                            )]),
+                        },
+                    )]),
+                    enumeration_complete: true,
+                    ..Default::default()
+                },
+            )]),
+            gaps: vec![],
+        };
+        let candidate = CandidateManifest {
+            format_version: FORMAT_VERSION,
+            capture: Digest::of(b"capture"),
+            contract: Digest::of(b"contract"),
+            plan: Digest::of(b"plan"),
+            run_id: "test".into(),
+            destination: DestinationIdentity {
+                base_url: "http://localhost".into(),
+                document_id: "doc".into(),
+            },
+            tables: vec![TableMapping {
+                source_data_source: "table".into(),
+                destination_table: "Table".into(),
+                properties: vec![PropertyMapping {
+                    source_property: "value".into(),
+                    destination_column: "Value".into(),
+                    disposition: Disposition::Native,
+                }],
+                rows: vec![RowMapping {
+                    source_record: "record".into(),
+                    destination_row: 1,
+                }],
+            }],
+            created_ms: 0,
+        };
+        for (value, unavailable, status) in [
+            (json!(7), false, FindingStatus::Matched),
+            (json!(8), false, FindingStatus::Changed),
+            (json!(7), true, FindingStatus::Unresolved),
+        ] {
+            let destination = grist::ObservedDestination {
+                tables: BTreeMap::from([(
+                    "Table".into(),
+                    grist::ObservedTable {
+                        columns: BTreeMap::new(),
+                        rows: BTreeMap::from([(1, BTreeMap::from([("Value".into(), value)]))]),
+                    },
+                )]),
+                unavailable: if unavailable {
+                    BTreeMap::from([("Table".into(), "read failed".into())])
+                } else {
+                    BTreeMap::new()
+                },
+                state_before: None,
+                state_after: None,
+                access_equal: false,
+                owner_only: Err("unobserved".into()),
+                receipts: vec![],
+            };
+            let map = Correspondence::validate(&source, &candidate, &destination);
+            let expected = check_identity_coverage("table", &source, &destination, &map);
+            for property in ["value", "missing"] {
+                let record = RecordRef {
+                    data_source: "table".into(),
+                    id: "record".into(),
+                };
+                let direct =
+                    compare_field("table", "record", property, &source, &destination, &map);
+                for query in [
+                    Query::Field {
+                        record: record.clone(),
+                        property: property.into(),
+                    },
+                    Query::Reference {
+                        record: record.clone(),
+                        property: property.into(),
+                    },
+                ] {
+                    assert_eq!(
+                        compare_snapshot(&query, &source, &destination, &map),
+                        direct
+                    );
+                }
+            }
+            assert_eq!(expected.0, status);
+            assert_eq!(map.identity_valid, status == FindingStatus::Matched);
+            for _ in 0..2 {
+                assert_eq!(
+                    check_capability(
+                        "identity_coverage",
+                        Some("table"),
+                        None,
+                        &source,
+                        &destination,
+                        &map
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod byte_equality_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn serialization_comparison_preserves_bytes_and_length_across_chunks() {
+        for (expected, chunks, equal) in [
+            (b"".as_slice(), vec![], true),
+            (b"abc".as_slice(), vec![b"a".as_slice(), b"", b"bc"], true),
+            (b"abc".as_slice(), vec![b"ab".as_slice()], false),
+            (b"abc".as_slice(), vec![b"abcd".as_slice()], false),
+            (b"abc".as_slice(), vec![b"abd".as_slice(), b"abc"], false),
+        ] {
+            let mut comparison = ByteEqualityWriter::new(expected);
+            for chunk in chunks {
+                comparison.write_all(chunk).unwrap();
+            }
+            comparison.flush().unwrap();
+            assert_eq!(comparison.is_equal(), equal);
+        }
+    }
+
+    #[test]
+    fn serialized_numbers_and_nested_values_keep_their_exact_representation() {
+        for raw in [
+            r#"{"value":-0.0}"#,
+            r#"{"value":0.0}"#,
+            r#"{"value":9007199254740993}"#,
+            r#"{"items":[null,true,"quotes \" and 日本語",{"n":1e-10}]}"#,
+        ] {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let mut comparison = ByteEqualityWriter::new(&bytes);
+            serde_json::to_writer(&mut comparison, &value).unwrap();
+            assert!(comparison.is_equal());
+        }
+        let negative: serde_json::Value = serde_json::from_str("-0.0").unwrap();
+        let positive: serde_json::Value = serde_json::from_str("0.0").unwrap();
+        let bytes = serde_json::to_vec(&positive).unwrap();
+        let mut comparison = ByteEqualityWriter::new(&bytes);
+        serde_json::to_writer(&mut comparison, &negative).unwrap();
+        assert!(!comparison.is_equal());
+    }
+}

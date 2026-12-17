@@ -36,6 +36,86 @@ fn sample() -> EvaluatedCandidate {
     }
 }
 
+fn previous_dictionary_bytes(report: &EvaluatedCandidate) -> Vec<u8> {
+    let mut results = Vec::<FindingResult>::new();
+    let mut indices = BTreeMap::<FindingResult, usize>::new();
+    let mut findings = Vec::new();
+    for finding in &report.findings {
+        let result = FindingResult {
+            status: finding.status,
+            detail: finding.detail.clone(),
+            evidence: finding.evidence.clone(),
+        };
+        let result = if let Some(index) = indices.get(&result) {
+            *index
+        } else {
+            let index = results.len();
+            indices.insert(result.clone(), index);
+            results.push(result);
+            index
+        };
+        findings.push(NormalizedFinding {
+            obligation: finding.obligation.clone(),
+            result,
+        });
+    }
+    let mut value = serde_json::to_value(report).unwrap();
+    value["evaluation_encoding"] = "finding_dictionary_v1".into();
+    value["finding_results"] = serde_json::to_value(results).unwrap();
+    value["findings"] = serde_json::to_value(findings).unwrap();
+    serde_json::to_vec(&value).unwrap()
+}
+
+#[test]
+fn persistence_preserves_canonical_dictionary_bytes() {
+    let root = std::env::temp_dir().join(format!(
+        "uncede-evaluation-encoding-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let store = ObjectStore::new(&root);
+    for profile in [BehaviorProfile::LegacyV0, BehaviorProfile::RefListV1] {
+        for with_states in [false, true] {
+            let mut report = sample();
+            report.behavior_profile = profile;
+            if with_states {
+                report
+                    .limitations
+                    .push("quotes \" newline\n Unicode 日本語".into());
+            } else {
+                report.state_before = None;
+                report.state_after = None;
+                report.limitations.clear();
+            }
+            for status in [FindingStatus::Unresolved, FindingStatus::Changed] {
+                report.findings.push(Finding {
+                    obligation: format!("status:{status:?}"),
+                    status,
+                    detail: "same result".into(),
+                    evidence: vec![Digest::of(b"receipt"), Digest::of(b"second")],
+                });
+            }
+            report.findings.push(report.findings[0].clone());
+            report.findings.last_mut().unwrap().obligation = "later duplicate".into();
+            for empty in [false, true] {
+                if empty {
+                    report.findings.clear();
+                }
+                let expected = previous_dictionary_bytes(&report);
+                let digest = report.persist(&store).unwrap();
+                assert_eq!(digest, Digest::of(&expected));
+                assert_eq!(store.read(&digest).unwrap(), expected);
+                let expanded: EvaluatedCandidate = store.read_json(&digest).unwrap();
+                assert_eq!(
+                    serde_json::to_value(expanded).unwrap(),
+                    serde_json::to_value(&report).unwrap()
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn persisted_dictionary_expands_to_unchanged_public_report() {
     let expected = serde_json::to_value(sample()).unwrap();

@@ -3,14 +3,12 @@ use serde_json::Number;
 /// Compare finite JSON decimal values without passing integers through a float.
 /// arbitrary_precision preserves response lexemes before this interpretation.
 pub(crate) fn equal(left: &Number, right: &Number) -> bool {
-    canonical(left) == canonical(right)
+    left == right || canonical(left) == canonical(right)
 }
 
 fn canonical(value: &Number) -> (bool, String, String) {
-    let text = value.to_string();
-    let (negative, unsigned) = text
-        .strip_prefix('-')
-        .map_or((false, text.as_str()), |s| (true, s));
+    let text = value.as_str();
+    let (negative, unsigned) = text.strip_prefix('-').map_or((false, text), |s| (true, s));
     let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
     let fraction = mantissa
         .split_once('.')
@@ -96,6 +94,42 @@ mod tests {
 
     fn number(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn identical_lexemes_and_canonical_fallback_preserve_exact_equality() {
+        for text in [
+            "0",
+            "-0",
+            "1.000",
+            "9007199254740993",
+            "18446744073709551615",
+            "1e10000000000000000000000000000000000000000",
+        ] {
+            let Value::Number(value) = number(text) else {
+                unreachable!()
+            };
+            assert!(super::equal(&value, &value.clone()));
+        }
+        for left in ["-0", "0.00", "1", "1.00", "1e0", "9007199254740993"] {
+            for right in [
+                "0",
+                "-0.0",
+                "1.0",
+                "10e-1",
+                "9007199254740992",
+                "9007199254740993.0",
+            ] {
+                let (Value::Number(left), Value::Number(right)) = (number(left), number(right))
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    super::equal(&left, &right),
+                    super::canonical(&left) == super::canonical(&right)
+                );
+            }
+        }
     }
 
     #[test]

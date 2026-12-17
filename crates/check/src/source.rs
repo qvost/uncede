@@ -71,7 +71,18 @@ impl SourceData {
         profile: BehaviorProfile,
     ) -> Result<Self> {
         let manifest: CaptureManifest = store.read_json(capture)?;
-        manifest.validate(store)?;
+        // Verify each body once, then parse the retained bytes below. The
+        // callback preserves the original verification order and integrity
+        // checks; only the second read and re-hash disappear.
+        let mut verified = BTreeMap::<Digest, Vec<u8>>::new();
+        manifest.validate_with_body(|digest| {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                verified.entry(digest.clone())
+            {
+                entry.insert(store.read(digest)?);
+            }
+            Ok(())
+        })?;
         let mut source = Self {
             tables: manifest
                 .scope
@@ -88,11 +99,12 @@ impl SourceData {
         );
         let mut bodies = BTreeMap::new();
         for receipt in &source.manifest.observations {
-            bodies.insert(
-                receipt.id.clone(),
-                store.read_json::<Value>(&receipt.response.body)?,
-            );
+            let bytes = verified
+                .get(&receipt.response.body)
+                .context("observation body was not verified")?;
+            bodies.insert(receipt.id.clone(), serde_json::from_slice::<Value>(bytes)?);
         }
+        drop(verified);
         for (table_id, table) in &mut source.tables {
             let schemas: Vec<_> = source.manifest.observations.iter().filter(|r| matches!(&r.kind, ObservationKind::Schema { data_source, .. } if data_source == table_id) && (200..300).contains(&r.response.status)).collect();
             let Some(first) = schemas.first() else {
@@ -215,7 +227,8 @@ impl SourceData {
                         }
                         record.fields.insert(property.id.clone(), field);
                     }
-                    if let Some(previous) = table.records.insert(id.clone(), record.clone()) {
+                    if let Some(previous) = table.records.insert(id.clone(), record) {
+                        let record = &table.records[&id];
                         let previous_raw: Vec<_> = previous
                             .fields
                             .iter()
