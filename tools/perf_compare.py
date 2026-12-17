@@ -21,6 +21,7 @@ import time
 
 from perf_route import (API, Files, ROOT, Runner, check, make_fixture, private,
                         read_json, sha)
+from perf_validation import validate_trial_evidence
 
 
 SYSTEMS = ("before", "after")
@@ -63,9 +64,19 @@ def summarize(root, review_path=None):
                 gaps.append(f"{size}/{label}: a trial failed or returned a timed HTTP error")
             if value["input_sha256"] != manifest["inputs"][str(size)]["sha256"]:
                 gaps.append(f"{size}/{label}: input digest differs")
-            if any(phase.get("executable_sha256", build["cli_sha256"]) != build["cli_sha256"]
+            if not value["phases"] or any(phase.get("executable_sha256") != build["cli_sha256"]
                    for phase in value["phases"].values()):
                 gaps.append(f"{size}/{label}: timed executable binding differs")
+            if value["status"] == "passed":
+                try:
+                    check((value["tasks"], value["customers"], value["system"], value["repetition"], value["profiled_excluded"])
+                          == (size, size // 5, "uncede", row["repetition"], row["excluded"]), "trial identity differs")
+                    fixture = root / manifest["inputs"][str(size)]["path"]
+                    check(fixture.resolve().is_relative_to(root.resolve())
+                          and sha(fixture.read_bytes()) == value["input_sha256"], "retained input differs")
+                    validate_trial_evidence(root / label, value, build, fixture)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+                    gaps.append(f"{size}/{label}: incomplete retained evidence: {error}")
             if row["excluded"]:
                 profiles[row["result"]["path"]] = row["result"]["sha256"]
             else:
@@ -143,9 +154,11 @@ def main():
                 "cache_policy": "Fresh documents and runs; shared OS and native server caches warm and uncontrolled; profile trials excluded; process-owned proxies included equally.",
                 "uncede_batching": "Unchanged reviewed route policy: at most 10000 rows and 1 MiB serialized action bodies; each build retains all durable state checks.",
                 "harness_sha256": sha(Path(__file__).read_bytes()), "route_harness_sha256": sha((ROOT / "tools/perf_route.py").read_bytes()),
+                "validator_sha256": sha(Path(validate_trial_evidence.__code__.co_filename).read_bytes()),
                 "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "inputs": {}, "trials": []}
     files.put("comparison.json", manifest)
-    files.put("harness-source.json", {"comparison": Path(__file__).read_text(), "route": (ROOT / "tools/perf_route.py").read_text()})
+    files.put("harness-source.json", {"comparison": Path(__file__).read_text(), "route": (ROOT / "tools/perf_route.py").read_text(),
+                                      "validator": Path(validate_trial_evidence.__code__.co_filename).read_text()})
     runners = {}
     for label, build in builds.items():
         directory = root / label

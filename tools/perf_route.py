@@ -33,6 +33,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from perf_validation import validate_report, validate_trial_evidence
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CUSTOMERS = "10000000-0000-4000-8000-000000000001"
@@ -304,7 +306,7 @@ class CountProxy:
         self.server.server_close()
         self.thread.join(timeout=5)
         check(not self.thread.is_alive(), "measurement proxy did not close")
-        self.files.put(f"{self.case}/http.json", self.entries)
+        self.receipt = self.files.put(f"{self.case}/http.json", self.entries)
 
     def stats(self, offset=0):
         entries = self.entries[offset:]
@@ -496,7 +498,8 @@ class Runner:
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         body = {"argv": list(map(str, args)), "exit_code": result.returncode,
                 "stdout": result.stdout.decode(errors="replace"), "stderr": result.stderr.decode(errors="replace"),
-                "elapsed_ns": elapsed, "child_cpu_seconds": after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime}
+                "elapsed_ns": elapsed, "child_cpu_seconds": after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime,
+                "executable_sha256": executable_digest}
         receipt = self.files.put(relative, body)
         check(sha(executable.read_bytes()) == executable_digest, "executable changed during the command")
         check(result.returncode in (0, 2), f"CLI failed; see {relative}")
@@ -554,6 +557,7 @@ class Runner:
                         parent_cpu_seconds=self_cpu.ru_utime + self_cpu.ru_stime - initial_self.ru_utime - initial_self.ru_stime,
                         child_cpu_seconds=child_after.ru_utime + child_after.ru_stime - child_before.ru_utime - child_before.ru_stime,
                         timed_http=proxy.stats(), destination=document)
+                    result["embedded_check"] = validate_report(run, evaluation, self.executable_hashes[str(cli.resolve())])
                     findings = evaluation["result"]["findings"]
                     statuses = Counter(finding["status"] for finding in findings)
                     # Every captured read must match, while source-native traces
@@ -573,8 +577,12 @@ class Runner:
                     check(result["timed_http"]["inserted_rows"] == size + size // 5, "native inserted row work differs from the workload")
                     audit = self.audit(api, run, fixture, size)
                     result["audit"] = self.files.put(tag + "/all-row-audit.json", audit)
-                    _, standalone = self.command([self.args.checker, "--store", run, "--capture", run / "capture.ref",
+                    physical, standalone = self.command([self.args.checker, "--store", run, "--capture", run / "capture.ref",
                         "--candidate", run / "candidate.ref", "--contract", run / "contract.ref"], tag + "/standalone-checker.json")
+                    result["standalone_checker"] = standalone
+                    result["standalone_check"] = validate_report(run, physical, self.executable_hashes[str(self.args.checker.resolve())])
+                    check(result["embedded_check"]["finding_status_sha256"] == result["standalone_check"]["finding_status_sha256"],
+                          "embedded and standalone findings differ")
                     result["standalone_checker_exit"] = standalone["exit_code"]
                     result["status"] = "passed"
                 except Exception as error:
@@ -595,8 +603,10 @@ class Runner:
                             result["native_close"] = "native force-reload succeeded outside timed region; file retained"
                         except Exception as error:
                             result["native_close"] = type(error).__name__
+                            result.update(status="failed", close_error=str(error))
                     result["created_documents"] = list(proxy.documents)
             result["server_process_sample"] = sample.result()
+        result["http"] = proxy.receipt
         if (run / "run.sqlite").exists():
             result["journal_bytes"] = sum(p.stat().st_size for p in run.glob("run.sqlite*") if p.is_file())
         result["retained_bytes"] = sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())
@@ -607,13 +617,31 @@ class Runner:
         candidate = object_ref(run, "candidate")[1]
         sources = raw_tables(fixture)
         snapshots, mappings = {}, {table["source_data_source"]: table for table in candidate["tables"]}
+        check(len(mappings) == len(candidate["tables"]) and set(mappings) == set(sources)
+              and len({t["destination_table"] for t in mappings.values()}) == len(mappings),
+              "audit table correspondence is incomplete or duplicate")
         reads = 0
         for source, table in mappings.items():
+            mapped_rows = table["rows"]
+            mapped_props = table["properties"]
+            check(len(mapped_rows) == len(sources[source]["rows"])
+                  and {r["source_record"] for r in mapped_rows} == set(sources[source]["rows"])
+                  and len({r["destination_row"] for r in mapped_rows}) == len(mapped_rows)
+                  and all(type(r["destination_row"]) is int and r["destination_row"] > 0 for r in mapped_rows),
+                  "audit row correspondence is incomplete or duplicate")
+            check(len(mapped_props) == len(sources[source]["properties"])
+                  and {p["source_property"] for p in mapped_props} == {p["id"] for p in sources[source]["properties"].values()}
+                  and len({p["destination_column"] for p in mapped_props}) == len(mapped_props),
+                  "audit property correspondence is incomplete or duplicate")
             tid = table["destination_table"]
             rows = api.json("GET", f"/api/docs/{candidate['destination']['document_id']}/tables/{tid}/records?hidden=true")["records"]
             columns = api.json("GET", f"/api/docs/{candidate['destination']['document_id']}/tables/{tid}/columns?hidden=true")["columns"]
             snapshots[source] = {"rows": rows, "columns": columns}
-            check(len(rows) == len(sources[source]["rows"]), "audit row count differs")
+            check(len(rows) == len(sources[source]["rows"])
+                  and len({r["id"] for r in rows}) == len(rows)
+                  and {r["id"] for r in rows} == {r["destination_row"] for r in table["rows"]}
+                  and all(type(r["id"]) is int for r in rows), "audit row count or identities differ")
+            check(len({c["id"] for c in columns}) == len(columns), "audit duplicate native columns")
         for source, table in mappings.items():
             actual = {row["id"]: row["fields"] for row in snapshots[source]["rows"]}
             props = {p["source_property"]: p["destination_column"] for p in table["properties"]}
@@ -628,12 +656,20 @@ class Runner:
                         target = sources[source]["properties"][label]["relation"]["data_source_id"]
                         expected = targets[target][expected[0]] if expected else 0
                         check(types[column]["type"] == "Ref:" + mappings[target]["destination_table"], "audit reference output type differs")
+                    if prop["type"] == "checkbox":
+                        check(type(fields[column]) is bool and types[column]["type"] == "Bool", "boolean output type differs")
+                    if prop["type"] in {"title", "rich_text"}:
+                        check(isinstance(fields[column], str), "text output type differs")
+                    if prop["type"] == "relation":
+                        check(type(fields[column]) is int, "reference output is not an integer row ID")
                     if prop["type"] in ("number", "formula"):
                         check(isinstance(fields[column], (int, float)) and not isinstance(fields[column], bool), "numeric output is text or another type")
                     if prop["type"] == "formula":
                         check(types[column]["type"] == "Numeric" and types[column]["isFormula"] is True, "formula output is frozen or non-Numeric")
                     check(fields[column] == expected, "all-row audit found a value or reference mismatch")
                     reads += 1
+        expected_fields = sum(len(r["properties"]) for table in sources.values() for r in table["rows"].values())
+        check(reads == expected_fields and reads > 0, "all-row audit skipped fields")
         return {"customers": size // 5, "tasks": size, "checked_fields": reads, "all_values_references_and_output_types_match": True,
                 "native_snapshots": snapshots, "origin": "synthetic source literals compared with actual native destination reads"}
 
@@ -658,6 +694,13 @@ def summarize(directory, review_path=None):
         if [(item["repetition"], item["system"]) for item in ordered] != expected_order:
             gaps.append(f"{size}: measured execution order differs from the declared alternating repetitions")
         for item in profiles + ordered:
+            if item["status"] == "passed":
+                try:
+                    fixture = directory / f"inputs/{size}/capture.json"
+                    check(sha(fixture.read_bytes()) == item["input_sha256"], "performance input differs")
+                    validate_trial_evidence(directory, item, manifest, fixture)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+                    gaps.append(f"{size}/{item['system']}: incomplete retained evidence: {error}")
             for name, phase in item["phases"].items():
                 if "executable_sha256" in phase and phase["executable_sha256"] != manifest["cli_sha256"]:
                     gaps.append(f"{size}/{item['system']}: {name} executable differs from the bound release")
@@ -701,6 +744,7 @@ def main():
     check(bool(sizes) and len(set(sizes)) == len(sizes) and all(s in (100, 1000, 10000) for s in sizes), "unsupported or duplicate workload size")
     check(args.repetitions == 1 or args.repetitions >= 5, "use one excluded diagnostic or at least five alternating repetitions")
     check(args.workspace is not None and args.workspace > 0, "select an explicit dedicated disposable workspace")
+    args.cli, args.checker = args.cli.resolve(), args.checker.resolve()
     check(args.cli.is_file() and args.checker.is_file(), "build both release executables before running")
     base, token = os.environ.get("GRIST_URL", ""), os.environ.get("GRIST_API_KEY", "")
     check(base and token, "provide runtime GRIST_URL and GRIST_API_KEY")
@@ -712,8 +756,10 @@ def main():
     check(isinstance(profile.get("id"), int) and not profile.get("anonymous"), "native owner is unobserved")
     private(upstream.json("GET", f"/api/workspaces/{args.workspace}/access"), profile["id"])
     files.put("run.json", {"sizes": sizes, "repetitions": args.repetitions, "systems": SYSTEMS, "workspace": args.workspace,
+        "cli": str(args.cli), "checker": str(args.checker),
         "cli_sha256": sha(args.cli.read_bytes()), "checker_sha256": sha(args.checker.read_bytes()),
-        "harness_sha256": sha(Path(__file__).read_bytes()), "baseline_reference_sha256": sha((ROOT / "benchmarks/support.py").read_bytes()),
+        "harness_sha256": sha(Path(__file__).read_bytes()), "validator_sha256": sha(Path(validate_report.__code__.co_filename).read_bytes()),
+        "baseline_reference_sha256": sha((ROOT / "benchmarks/support.py").read_bytes()),
         "rules": RULE, "rules_sha256": sha(RULE.encode()), "platform": platform.platform(), "python": platform.python_version(),
         "baseline_destination_batching": {"policy": "one BulkAddRecord per populated full table", "max_request_bytes": MAX_BODY,
                                            "max_tasks": 10000, "max_customers": 2000},
@@ -727,7 +773,7 @@ def main():
                         "Counting proxy affects both routes and is included in route time; parent CPU exposes controller saturation.",
                         "No release-build proof beyond the explicitly supplied executable path and retained hash.",
                         "One local machine, no held-out performance evaluation or world ranking."]})
-    files.put("harness-source.json", {"source": Path(__file__).read_text()})
+    files.put("harness-source.json", {"source": Path(__file__).read_text(), "validator": Path(validate_report.__code__.co_filename).read_text()})
     runner = Runner(args, files, upstream, profile["id"])
     failures = 0
     for size in sizes:

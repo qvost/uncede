@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "benchmarks" / "v1"))
 from evidence_integrity import bounded_bytes
 from execution import TypedProxy
 from perf_compare import host_snapshot as legacy_host_snapshot
+from perf_validation import validate_report
 from perf_route import API, Files, Runner as LegacyAudit, check, make_fixture, object_ref, read_json, sha
 from support import Evidence, Grist, encoded
 
@@ -252,44 +253,6 @@ def measured_process(argv, environment, *, timeout):
             "timed_out": timed_out.is_set()}
 
 
-def validate_report(directory, output):
-    """Partial is allowed only with the complete required captured-read inventory."""
-    capture, _ = object_ref(directory, "capture")
-    contract_key, contract = object_ref(directory, "contract")
-    candidate, _ = object_ref(directory, "candidate")
-    report = output["result"]
-    raw = bounded_bytes(Path(directory) / "objects" / output["evaluation"])
-    stored = json.loads(raw)
-    if stored.get("evaluation_encoding") == "finding_dictionary_v1":
-        results = stored.get("finding_results")
-        check(isinstance(results, list), "stored evaluation result dictionary is malformed")
-        expanded = []
-        for finding in stored.get("findings", []):
-            index = finding.get("result")
-            check(isinstance(index, int) and 0 <= index < len(results),
-                  "stored evaluation result index is invalid")
-            result = results[index]
-            check(isinstance(result, dict) and set(result) == {"status", "detail", "evidence"},
-                  "stored evaluation result is malformed")
-            expanded.append({"obligation": finding.get("obligation"), **result})
-        stored = {key: value for key, value in stored.items()
-                  if key not in {"evaluation_encoding", "finding_results", "findings"}}
-        stored["findings"] = expanded
-    check(sha(raw) == output["evaluation"] and stored == report,
-          "physical stdout differs from its CAS report")
-    check(report["capture"] == capture and report["contract"] == contract_key
-          and report["candidate"] == candidate and report["source_origin"] == "synthetic",
-          "measurement report dependencies or source origin differ")
-    findings = {finding["obligation"]: finding for finding in report["findings"]}
-    check(len(findings) == len(report["findings"])
-          and set(findings) == {o["id"] for o in contract["obligations"]}, "measurement finding inventory differs")
-    required = {o["id"] for o in contract["obligations"] if o["required"] and o["evidence"] == "captured_reads"}
-    check(required and all(findings[key]["status"] == "matched" for key in required)
-          and all(f["status"] != "changed" for f in findings.values()),
-          "measurement found Changed behavior or missing required captured reads")
-    return {"evaluation": output["evaluation"], "required_captured_reads": len(required),
-            "required_captured_reads_matched": len(required), "statuses": dict(Counter(f["status"] for f in findings.values())),
-            "inventory_exact": True, "source_origin": "synthetic"}
 
 
 class TransportEvidence(Evidence):
@@ -559,6 +522,7 @@ def main():
     for item in inputs.values():
         item["sha256"] = sha(bounded_bytes(root / item["path"]))
     harnesses = [Path(__file__), ROOT / "tools" / "perf_route.py", ROOT / "tools" / "perf_compare.py",
+                 Path(validate_report.__code__.co_filename),
                  *sorted((ROOT / "benchmarks").glob("*.py")), *sorted((ROOT / "benchmarks" / "v1").glob("*.py"))]
     harness_hashes = {str(path.relative_to(ROOT)): sha(bounded_bytes(path)) for path in harnesses}
     frozen = {"format_version": 1, "builds": builds, "inputs": inputs, "sizes": sizes,

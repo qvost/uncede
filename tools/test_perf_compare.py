@@ -30,15 +30,15 @@ class ComparisonAdmission(unittest.TestCase):
         files.put(review.name, {"100": {"profiles": profiles, "limiter": "Synthetic unit fixture, no real performance claim.", "tuned": True}})
         return manifest, review
 
-    def test_profiles_and_five_alternating_pairs_are_required(self):
+    def test_profiles_and_five_pairs_cannot_replace_missing_trial_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest, review = self.fixture(root)
             self.assertEqual(summarize(root)["measurements"], {})
             result = summarize(root, review)
-            self.assertEqual(result["status"], "measured")
-            self.assertEqual(result["measurements"]["100/before"]["median_ms"], 100)
-            self.assertEqual(result["measurements"]["100/after"]["runs"], 5)
+            self.assertEqual(result["status"], "inconclusive")
+            self.assertEqual(result["measurements"], {})
+            self.assertTrue(any("incomplete retained evidence" in gap for gap in result["gaps"]))
             broken = copy.deepcopy(manifest)
             broken["trials"][2:4] = reversed(broken["trials"][2:4])
             Files(root, None).put("comparison.json", broken)
