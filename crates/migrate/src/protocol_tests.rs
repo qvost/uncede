@@ -551,6 +551,7 @@ struct State {
     tables: BTreeMap<String, FixtureTable>,
     private: bool,
     table_inventory_reads: usize,
+    head_reads: usize,
     injected_owner_edit: bool,
     requests: usize,
     apply_bodies: Vec<Value>,
@@ -564,6 +565,7 @@ struct State {
     change_head_on_second_primary_read: bool,
     reassign_on_second_alias_lookup: bool,
     primary_reads: usize,
+    change_head_on_admission_guard: bool,
 }
 
 type FixtureTable = (
@@ -677,6 +679,10 @@ impl Server {
                         state.metadata.clone()
                     }
                     ("GET", "/api/docs/doc1/states") => {
+                        state.head_reads += 1;
+                        if state.change_head_on_admission_guard && state.head_reads == 6 {
+                            state.number += 1;
+                        }
                         json!({"states":[{"n":state.number,"h":format!("hash{}",state.number)}]})
                     }
                     ("GET", "/api/docs/doc1/tables") => {
@@ -1052,7 +1058,7 @@ fn migrate(
 }
 
 #[test]
-fn only_current_process_verified_states_can_skip_a_redundant_full_scan() {
+fn admitted_and_current_process_states_can_skip_a_redundant_full_scan() {
     let fixture = fixture();
     let plan = assessment(&fixture).plan;
     let server = Server::start(Fault::None, true);
@@ -1065,12 +1071,30 @@ fn only_current_process_verified_states_can_skip_a_redundant_full_scan() {
     assert_eq!(count, 2);
     assert!(count < effect_count);
     let reads = server.state.lock().unwrap().table_inventory_reads;
-    assert_eq!(reads, count + 3);
+    assert_eq!(reads, count + 2);
     migrate(&fixture, &plan, &connection).unwrap();
     assert_eq!(
         server.state.lock().unwrap().table_inventory_reads,
         reads + 1
     );
+}
+
+#[test]
+fn a_history_advance_after_creation_admission_stops_before_the_first_write() {
+    let fixture = fixture();
+    let plan = assessment(&fixture).plan;
+    let server = Server::start(Fault::None, true);
+    server.state.lock().unwrap().change_head_on_admission_guard = true;
+    let error = migrate(&fixture, &plan, &server.connection())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed outside migration"), "{error}");
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.head_reads, 6);
+    // Creation admission reads the inventory explicitly and through observe.
+    assert_eq!(state.table_inventory_reads, 2);
+    assert_eq!(state.apply_calls, 0);
+    assert_eq!(state.number, 2);
 }
 
 #[test]

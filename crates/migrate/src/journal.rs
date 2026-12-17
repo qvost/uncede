@@ -1,6 +1,7 @@
 use crate::{
     grist::{
-        GristConnection, Head, MAX_JSON_REQUEST_BYTES, RemoteColumn, RemoteState, RemoteTable,
+        GristConnection, Head, MAX_JSON_REQUEST_BYTES, PreparedApply, RemoteColumn, RemoteState,
+        RemoteTable,
     },
     lower::{Column, ColumnKind, DesiredRow, Plan, PlannedTable, reference_insert_order},
     numeric::number_equal,
@@ -636,13 +637,14 @@ impl Journal {
         batch: &Batch,
         expected: &[Effect],
         before: &RemoteState,
-    ) -> Result<Value> {
-        let request = batch.actions(expected, before)?;
-        let digest = Digest::of(&serde_json::to_vec(&request)?);
+    ) -> Result<PreparedApply> {
+        let request = PreparedApply::new(&batch.actions(expected, before)?)?;
+        let digest = Digest::of(request.bytes());
+        let before = serde_json::to_string(before)?;
         let transaction = self.db.transaction()?;
         let changed = transaction.execute(
             "UPDATE batches SET request_digest=?,before_state=? WHERE seq=? AND id=? AND body=? AND completed=0 AND before_state IS NULL AND request_digest IS NULL",
-            params![digest.as_str(), serde_json::to_string(before)?, index, batch.id.as_str(), serde_json::to_string(batch)?],
+            params![digest.as_str(), before, index, batch.id.as_str(), serde_json::to_string(batch)?],
         )?;
         ensure!(
             changed == 1,
@@ -650,7 +652,7 @@ impl Journal {
         );
         let changed = transaction.execute(
             "UPDATE effects SET before_state=? WHERE seq IN (SELECT effect_seq FROM batch_members WHERE batch_seq=?) AND completed=0 AND before_state IS NULL",
-            params![serde_json::to_string(before)?, index],
+            params![before, index],
         )?;
         ensure!(
             changed == batch.end - batch.start,
@@ -704,6 +706,11 @@ impl Journal {
         expected: &[Effect],
     ) -> Result<()> {
         let mut previous: Option<RemoteState> = self.get("expected_destination_state")?;
+        let admitted_pristine = previous
+            .as_ref()
+            .map(|state| crate::create::admitted_pristine_matches(self, document, state))
+            .transpose()?
+            .unwrap_or(false);
         let mut verified_in_process = false;
         for (index, batch) in self.prepare_batches(expected)?.iter().enumerate() {
             let record = self.db.query_row(
@@ -750,10 +757,9 @@ impl Journal {
                 .map(|value| serde_json::from_str::<RemoteState>(value))
                 .transpose()?;
             let stored_request = if let Some(stored) = &stored_before {
-                let request = batch.actions(expected, stored)?;
+                let request = PreparedApply::new(&batch.actions(expected, stored)?)?;
                 ensure!(
-                    record.request_digest.as_deref()
-                        == Some(Digest::of(&serde_json::to_vec(&request)?).as_str()),
+                    record.request_digest.as_deref() == Some(Digest::of(request.bytes()).as_str()),
                     "batch request differs from durable intent"
                 );
                 if let Some(previous) = &previous {
@@ -767,7 +773,11 @@ impl Journal {
                 ensure!(receipt.is_none(), "batch receipt has no durable intent");
                 None
             };
-            let current = if stored_before.is_none() && verified_in_process {
+            let current = if stored_before.is_none()
+                && (verified_in_process || (index == 0 && admitted_pristine))
+            {
+                // Creation admission is already a full observation. Its exact
+                // pristine state can share the same fresh-head guard as a batch.
                 let verified = previous
                     .as_ref()
                     .context("verified destination state is missing")?;
@@ -811,7 +821,7 @@ impl Journal {
                 let request = self.begin_batch(index, batch, expected, &current)?;
                 (current, request)
             };
-            let receipt = connection.apply(document, &request)?;
+            let receipt = connection.apply_prepared(document, request)?;
             // Persist a received receipt before observation. A restart must not
             // reclassify a known mismatched receipt as an unreceived response.
             self.record_receipt(index, batch, &receipt)?;
@@ -1763,10 +1773,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(serde_json::from_str::<Batch>(&body).unwrap(), batch);
-        assert_eq!(
-            digest,
-            Digest::of(&serde_json::to_vec(&request).unwrap()).as_str()
-        );
+        assert_eq!(digest, Digest::of(request.bytes()).as_str());
         assert_eq!(
             serde_json::from_str::<RemoteState>(&stored).unwrap(),
             before

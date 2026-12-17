@@ -338,6 +338,19 @@ fn pristine_state(state: &RemoteState) -> Result<()> {
     Ok(())
 }
 
+// obtain_document validates the admission and its evidence before execute runs.
+// Reuse is limited to that exact pristine projection and document identity.
+pub(crate) fn admitted_pristine_matches(
+    journal: &Journal,
+    document: &str,
+    state: &RemoteState,
+) -> Result<bool> {
+    let Some(admission) = journal.get::<Admission>(ADMISSION)? else {
+        return Ok(false);
+    };
+    Ok(admission.version == 1 && admission.document_id == document && admission.pristine == *state)
+}
+
 /// A pending intent is deliberately terminal unless a positive native claim can
 /// be admitted. Neither a missing alias nor a failed read authorizes another POST.
 pub(crate) fn obtain_document(

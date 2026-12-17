@@ -16,6 +16,32 @@ use url::Url;
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_JSON_REQUEST_BYTES: usize = 1024 * 1024;
 
+// Own the exact bytes that the journal hashes and the HTTP client sends.
+pub(crate) struct PreparedApply {
+    bytes: Vec<u8>,
+}
+
+impl PreparedApply {
+    pub(crate) fn new(actions: &Value) -> Result<Self> {
+        ensure!(
+            actions
+                .as_array()
+                .is_some_and(|actions| !actions.is_empty() && actions.iter().all(Value::is_array)),
+            "apply requires a nonempty ordered action array"
+        );
+        let bytes = serde_json::to_vec(actions)?;
+        ensure!(
+            bytes.len() <= MAX_JSON_REQUEST_BYTES,
+            "destination JSON request exceeds the 1 MiB bound"
+        );
+        Ok(Self { bytes })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Runtime-only credentials. Debug output never includes the token.
 pub struct GristConnection {
     base: Url,
@@ -100,13 +126,27 @@ impl GristConnection {
         body: Option<&Value>,
         hidden: bool,
     ) -> Result<Response> {
+        self.send_serialized(
+            method,
+            path,
+            body.map(serde_json::to_vec).transpose()?,
+            hidden,
+        )
+    }
+
+    fn send_serialized(
+        &self,
+        method: Method,
+        path: &[&str],
+        body: Option<Vec<u8>>,
+        hidden: bool,
+    ) -> Result<Response> {
         let mut url = self.endpoint(path)?;
         if hidden {
             url.query_pairs_mut().append_pair("hidden", "true");
         }
         let mut request = self.client.request(method, url).bearer_auth(&self.token);
-        if let Some(body) = body {
-            let bytes = serde_json::to_vec(body)?;
+        if let Some(bytes) = body {
             ensure!(
                 bytes.len() <= MAX_JSON_REQUEST_BYTES,
                 "destination JSON request exceeds the 1 MiB bound"
@@ -177,18 +217,18 @@ impl GristConnection {
         Ok(access)
     }
 
-    pub(crate) fn apply(&self, document: &str, actions: &Value) -> Result<Value> {
-        ensure!(
-            actions
-                .as_array()
-                .is_some_and(|actions| !actions.is_empty() && actions.iter().all(Value::is_array)),
-            "apply requires a nonempty ordered action array"
-        );
-        self.json(
+    pub(crate) fn apply_prepared(&self, document: &str, request: PreparedApply) -> Result<Value> {
+        decode_json(self.send_serialized(
             Method::POST,
             &["api", "docs", document, "apply"],
-            Some(actions),
-        )
+            Some(request.bytes),
+            false,
+        )?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(&self, document: &str, actions: &Value) -> Result<Value> {
+        self.apply_prepared(document, PreparedApply::new(actions)?)
     }
 
     pub(crate) fn head(&self, document: &str) -> Result<Head> {
@@ -484,5 +524,67 @@ mod tests {
         assert!(GristConnection::new("http://example.com/", "token".into()).is_err());
         let connection = GristConnection::new("http://127.0.0.1/", "private-token".into()).unwrap();
         assert!(!format!("{connection:?}").contains("private-token"));
+    }
+
+    #[test]
+    fn prepared_apply_sends_the_exact_digest_bound_bytes() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use uncede_artifact::Digest;
+
+        let actions: Value = serde_json::from_str(
+            r#"[["BulkAddRecord","People",[1],{"Name":["quotes \" slash \\ newline\n 日本語"],"Number":[-0.0]}]]"#,
+        )
+        .unwrap();
+        let request = PreparedApply::new(&actions).unwrap();
+        let expected = request.bytes().to_vec();
+        let digest = Digest::of(&expected);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            let split = loop {
+                let n = stream.read(&mut buffer).unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buffer[..n]);
+                if let Some(index) = bytes.windows(4).position(|chunk| chunk == b"\r\n\r\n") {
+                    break index + 4;
+                }
+                assert!(bytes.len() < 16 * 1024);
+            };
+            let header = std::str::from_utf8(&bytes[..split]).unwrap();
+            assert!(header.starts_with("POST /api/docs/doc/apply HTTP/1.1\r\n"));
+            let length: usize = header
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            while bytes.len() < split + length {
+                let n = stream.read(&mut buffer).unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            let body = bytes[split..].to_vec();
+            assert_eq!(body.len(), length);
+            let response = br#"{"actionNum":2,"actionHash":"wire-test"}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
+            stream.write_all(response).unwrap();
+            body
+        });
+        let connection =
+            GristConnection::new(&format!("http://{address}/"), "test-token".into()).unwrap();
+        let receipt = connection.apply_prepared("doc", request).unwrap();
+        assert_eq!(receipt["actionHash"], "wire-test");
+        let actual = receiver.join().unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(Digest::of(&actual), digest);
     }
 }
