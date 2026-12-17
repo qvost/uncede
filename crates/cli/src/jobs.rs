@@ -16,6 +16,20 @@ use uncede_artifact::Digest;
 const JOBS_DIR: &str = ".uncede-jobs";
 const CURRENT_FILE: &str = "current";
 const LOCK_FILE: &str = "launch.lock";
+const TRANSPORT_ENVIRONMENT: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    // The HTTP client uses this marker to suppress HTTP_PROXY in CGI processes.
+    "REQUEST_METHOD",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -267,6 +281,23 @@ fn write_current(directory: &Path, id: &str) -> Result<()> {
     write_bytes_atomic(&directory.join(CURRENT_FILE), format!("{id}\n").as_bytes())
 }
 
+fn configure_worker_environment(
+    command: &mut Command,
+    token_env: &str,
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) {
+    command.env_clear();
+    for name in TRANSPORT_ENVIRONMENT
+        .iter()
+        .copied()
+        .chain(std::iter::once(token_env))
+    {
+        if let Some(value) = lookup(name) {
+            command.env(name, value);
+        }
+    }
+}
+
 pub(crate) fn launch(
     run: &Path,
     binding: Binding,
@@ -303,6 +334,9 @@ pub(crate) fn launch(
     let stdout = private_create_new(&job_directory.join("result.json"))?;
     let stderr = private_create_new(&job_directory.join("error.log"))?;
     let mut command = Command::new(executable);
+    configure_worker_environment(&mut command, &binding.token_env, |name| {
+        std::env::var_os(name)
+    });
     command
         .args(worker_args)
         .arg("--job-id")
@@ -400,14 +434,27 @@ pub(crate) fn worker_finish(run: &Path, id: &str, exit_code: u8) -> Result<Recor
         record.phase == Phase::Running && worker_alive(&record),
         "job worker identity changed before completion"
     );
-    record.phase = if exit_code == 0 || exit_code == 2 {
+    let successful = exit_code == 0 || exit_code == 2;
+    let result_sync = if successful {
+        let path = directory.join(id).join("result.json");
+        (|| -> Result<()> {
+            ensure_private_file(&path)?;
+            OpenOptions::new().write(true).open(path)?.sync_all()?;
+            Ok(())
+        })()
+        .context("sync background migration result")
+    } else {
+        Ok(())
+    };
+    record.phase = if successful && result_sync.is_ok() {
         Phase::Completed
     } else {
         Phase::Failed
     };
-    record.exit_code = Some(exit_code);
+    record.exit_code = Some(if result_sync.is_ok() { exit_code } else { 1 });
     record.completed_ms = Some(now_ms()?);
     write_atomic(&record_path(&directory, id)?, &record)?;
+    result_sync?;
     Ok(record)
 }
 
@@ -432,6 +479,74 @@ mod tests {
         let run = std::env::temp_dir().join(format!("uncede-jobs-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&run).unwrap();
         run
+    }
+
+    fn queued_job() -> (PathBuf, String, PathBuf) {
+        let run = temporary_run();
+        let directory = jobs_dir(&run, true).unwrap().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let job_directory = directory.join(&id);
+        create_private_directory(&job_directory).unwrap();
+        let record = Record {
+            format_version: 1,
+            id: id.clone(),
+            binding: Binding {
+                plan: Digest::of(b"plan"),
+                destination: "http://127.0.0.1:8484/".into(),
+                workspace: 1,
+                token_env: "GRIST_API_KEY".into(),
+            },
+            phase: Phase::Queued,
+            worker: Worker {
+                pid: std::process::id(),
+                start_ticks: process_start_ticks(std::process::id()).unwrap(),
+            },
+            created_ms: now_ms().unwrap(),
+            started_ms: None,
+            completed_ms: None,
+            exit_code: None,
+        };
+        write_atomic(&job_directory.join("status.json"), &record).unwrap();
+        write_current(&directory, &id).unwrap();
+        (run, id, job_directory)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_receives_only_its_selected_credential_and_transport_settings() {
+        let environment: std::collections::BTreeMap<_, OsString> = [
+            ("SELECTED_TOKEN", "dummy-selected-token"),
+            ("UNRELATED_CANARY", "dummy-unrelated-secret"),
+            ("HTTPS_PROXY", "http://proxy.invalid:8080"),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+            ("SSL_CERT_FILE", "/tmp/dummy-ca.pem"),
+            ("REQUEST_METHOD", "GET"),
+            ("SSL_CERT_OTHER_SECRET", "dummy-unrelated-secret"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key, OsString::from(value)))
+        .collect();
+        let mut command = Command::new("/bin/sh");
+        command.env("UNRELATED_CANARY", "dummy-inherited-secret");
+        configure_worker_environment(&mut command, "SELECTED_TOKEN", |name| {
+            environment.get(name).cloned()
+        });
+        assert_eq!(command.get_envs().count(), 5);
+        assert!(command.get_args().next().is_none());
+        let status = command
+            .args([
+                "-c",
+                r#"test "$SELECTED_TOKEN" = dummy-selected-token &&
+                   test "$HTTPS_PROXY" = http://proxy.invalid:8080 &&
+                   test "$NO_PROXY" = localhost,127.0.0.1 &&
+                   test "$SSL_CERT_FILE" = /tmp/dummy-ca.pem &&
+                   test "$REQUEST_METHOD" = GET &&
+                   test -z "${UNRELATED_CANARY+x}" &&
+                   test -z "${SSL_CERT_OTHER_SECRET+x}""#,
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
@@ -513,32 +628,9 @@ mod tests {
 
     #[test]
     fn job_state_transitions_are_atomic_and_bound_to_the_worker() {
-        let run = temporary_run();
-        let directory = jobs_dir(&run, true).unwrap().unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let job_directory = directory.join(&id);
-        create_private_directory(&job_directory).unwrap();
-        let record = Record {
-            format_version: 1,
-            id: id.clone(),
-            binding: Binding {
-                plan: Digest::of(b"plan"),
-                destination: "http://127.0.0.1:8484/".into(),
-                workspace: 1,
-                token_env: "GRIST_API_KEY".into(),
-            },
-            phase: Phase::Queued,
-            worker: Worker {
-                pid: std::process::id(),
-                start_ticks: process_start_ticks(std::process::id()).unwrap(),
-            },
-            created_ms: now_ms().unwrap(),
-            started_ms: None,
-            completed_ms: None,
-            exit_code: None,
-        };
-        write_atomic(&job_directory.join("status.json"), &record).unwrap();
-        write_current(&directory, &id).unwrap();
+        let (run, id, job_directory) = queued_job();
+        let mut result = private_create_new(&job_directory.join("result.json")).unwrap();
+        result.write_all(b"{\"verdict\":\"partial\"}\n").unwrap();
 
         assert_eq!(worker_start(&run, &id).unwrap().phase, Phase::Running);
         let finished = worker_finish(&run, &id, 2).unwrap();
@@ -550,5 +642,19 @@ mod tests {
                 .is_some_and(|(record, alive)| { record.phase == Phase::Completed && alive })
         );
         fs::remove_dir_all(run).unwrap();
+    }
+
+    #[test]
+    fn a_result_publication_failure_cannot_complete_a_successful_job() {
+        for exit_code in [0, 2] {
+            let (run, id, _) = queued_job();
+            worker_start(&run, &id).unwrap();
+            assert!(worker_finish(&run, &id, exit_code).is_err());
+            let (record, _) = status(&run).unwrap().unwrap();
+            assert_eq!(record.phase, Phase::Failed);
+            assert_eq!(record.exit_code, Some(1));
+            assert!(record.completed_ms.is_some());
+            fs::remove_dir_all(run).unwrap();
+        }
     }
 }
